@@ -37,6 +37,7 @@ Defaults: horizontal 0, vertical 0.5, step = 100 ms (about 5 px per second down)
 
 - **Profiles**: one set of values per game. Click to switch, `+` to add, right-click to rename/delete, F4 / Shift+F4 or Ctrl+1-5 to switch. Everything is saved to `settings.json` automatically.
 - **Auto switch**: right-click a profile, **Link to a game…**, and pick the game (start it first) or type its .exe name. When that game comes to the front, the profile switches by itself (green dot on the chip). F4 still works inside the game.
+- **Tray**: minimizing hides the window to the system tray (next to the clock). Click the tray icon to bring it back; right-click it to switch the macro on/off or quit. Turn this off in **⚙ Settings**.
 - **HUD** pill: when a hotkey changes something in game, the new value shows briefly at the top of the screen (windowed/borderless games only; it never takes focus).
 - **On top** pill: keeps the window above other windows.
 - Double-click a value to type an exact number; scroll on a slider for one fine step; **Ctrl+Z** undoes the last change (up to 40 steps).
@@ -46,7 +47,8 @@ To stop it, close the window.
 ## Files
 
 - `ui.py`: the window and the pull loop
-- `macro.py`: Windows helpers it uses (keys, mouse moves, limits)
+- `macro.py`: Windows helpers it uses (keys, mouse moves, limits, which program is in front)
+- `tray.py`: the system tray icon
 - `Attack Shark Macro.pyw`, `run_ui.bat`: start it without a console
 - `AttackSharkMacroUI.spec`: build file. `py -m PyInstaller --clean AttackSharkMacroUI.spec` makes `dist\AttackSharkMacroUI.exe`, which is copied to `Attack Shark Macro.exe`.
 - `IMPROVEMENTS.md`: log of fixes and measurements

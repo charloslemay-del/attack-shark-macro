@@ -22,6 +22,7 @@ import tkinter as tk
 from tkinter import simpledialog
 
 import macro as m
+import tray as tray_mod
 
 # ---------------------------------------------------------------- settings
 
@@ -125,6 +126,7 @@ class Settings:
         self.enabled = True
         self.on_top = False
         self.hud = True          # show hotkey changes on screen while playing
+        self.tray = True         # minimizing hides the window to the system tray
         self.active = "Default"
         self.profiles = {}
         self.links = {}          # profile name -> game exe ("game.exe"), for auto switch
@@ -372,6 +374,8 @@ class Settings:
         if profiles:
             self.profiles = dict(list(profiles.items())[:MAX_PROFILES])
         self.on_top, self.hud = on_top, hud
+        if isinstance(data, dict):
+            self.tray = bool(data.get("tray", True))
         self.keys = self._clean_keys(data.get("keys") if isinstance(data, dict) else None)
         self.links = {}
         links = data.get("links") if isinstance(data, dict) else None
@@ -399,6 +403,7 @@ class Settings:
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"active": self.active, "on_top": self.on_top, "hud": self.hud,
+                           "tray": self.tray,
                            "profiles": self.profiles, "links": self.links,
                            "keys": self.keys}, f, indent=2)
             os.replace(tmp, SETTINGS_PATH)
@@ -944,6 +949,14 @@ class App:
         c.bind("<MouseWheel>", lambda e: self._wheel(e, 1 if e.delta > 0 else -1))
         c.bind("<Button-4>", lambda e: self._wheel(e, 1))
         c.bind("<Button-5>", lambda e: self._wheel(e, -1))
+        # System tray: minimize hides the window there (if turned on).
+        self.tray = None
+        self.hidden = False
+        self.closed = False
+        self.tray_tip = ""
+        root.bind("<Unmap>", self._on_unmap)
+        if self.s.tray:
+            self._start_tray()
         self.worker.start()
         self._tick()
 
@@ -1164,7 +1177,82 @@ class App:
         self.settings_row = len(ACTIONS) + 2
         tk.Button(d, text="Reset hotkeys", command=self.s.reset_keys).grid(
             row=self.settings_row, column=0, sticky="w", pady=(10, 0))
+        tk.Label(d, text="Window", bg=CARD, fg=TEXT, font=(FONT, 12, "bold")).grid(
+            row=self.settings_row + 1, column=0, columnspan=2, sticky="w", pady=(16, 4))
+        self.tray_var = tk.BooleanVar(value=self.s.tray)
+        tk.Checkbutton(d, text="Minimize to the system tray (click the tray icon to bring it back)",
+                       variable=self.tray_var, command=self._on_tray_option, bg=CARD,
+                       activebackground=CARD, font=(FONT, 9)).grid(
+            row=self.settings_row + 2, column=0, columnspan=2, sticky="w")
         self._refresh_settings()
+
+    # --- system tray
+    def _start_tray(self):
+        icon = os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "icon.ico")
+        self.tray = tray_mod.TrayIcon(icon if os.path.exists(icon) else None,
+                                      "Attack Shark Macro", self._tray_menu)
+        self.tray_tip = ""
+        self.tray.start()
+
+    def _stop_tray(self):
+        if self.tray is not None:
+            self.tray.stop()
+            self.tray = None
+        if self.hidden:
+            self._show()
+
+    def _tray_ok(self):
+        return self.tray is not None and self.tray.ok
+
+    def _tray_menu(self):
+        """Right-click menu. Runs on the tray thread: plain attributes only."""
+        return [("show", "Hide window" if not self.hidden else "Show window", False),
+                ("enable", "Macro on", self.s.enabled),
+                None,
+                ("quit", "Quit", False)]
+
+    def _on_tray_option(self):
+        self.s.tray = bool(self.tray_var.get())
+        self.s.bump()
+        if self.s.tray and self.tray is None:
+            self._start_tray()
+        elif not self.s.tray:
+            self._stop_tray()
+
+    def _on_unmap(self, e):
+        if e.widget is self.root and self.s.tray and self._tray_ok() \
+                and self.root.state() == "iconic":
+            self.root.after(0, self._hide)
+
+    def _hide(self):
+        self.hidden = True
+        self.root.withdraw()
+
+    def _show(self):
+        self.hidden = False
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-topmost", self.s.on_top)
+        self.root.focus_force()
+
+    def _tray_events(self):
+        while self.tray is not None:
+            try:
+                event = self.tray.events.get_nowait()
+            except Exception:  # queue.Empty
+                return
+            if event in ("toggle", "show"):
+                if self.hidden or self.root.state() == "iconic":
+                    self._show()
+                else:
+                    self._hide()
+            elif event == "enable":
+                self.s.enabled = not self.s.enabled
+                self.s.bump()
+            elif event == "quit":
+                self.close()
+                return
 
     def _choose_key(self, action):
         s = self.s
@@ -1257,6 +1345,16 @@ class App:
             c.itemconfig(self.pill_txt, text=pill)
             c.itemconfig(self.pill_dot, fill=dot)
 
+        if self._tray_ok():
+            tip = f"Attack Shark Macro: {state[0]} ({s.active})"
+            if tip != self.tray_tip:
+                self.tray_tip = tip
+                self.tray.set_tip(tip)
+        if self.tray is not None:
+            self._tray_events()
+            if self.closed:
+                return
+
         if w.error.startswith("SendInput"):
             err = f"{w.error}. Close and run again as administrator."
         else:
@@ -1267,9 +1365,13 @@ class App:
         self.root.after(50, self._tick)
 
     def close(self):
+        self.closed = True
         self.s.capturing = None
         self.worker.stop_event.set()
         self.worker.join(timeout=1.5)
+        if self.tray is not None:
+            self.tray.stop()
+            self.tray = None
         self.s.save()
         self.root.destroy()
 
