@@ -90,6 +90,47 @@ def spray_scale(t_ms, delay_ms, fade_ms, late_pct, limit_ms):
     return curve_scale(t_ms, fade_ms, late_pct)
 
 
+def _spray_breaks(delay_ms, fade_ms, late_pct, limit_ms):
+    """Times (ms into a pull) where spray_scale has a corner or a step.
+    Between two of them it is a straight line."""
+    breaks = []
+    if delay_ms > 0:
+        breaks.append(delay_ms)
+    if fade_ms > 0 and late_pct != 100:
+        breaks += [fade_ms, fade_ms + RAMP_MS]
+    if limit_ms > 0:
+        breaks.append(limit_ms)
+    return breaks
+
+
+def spray_average(t0_ms, t1_ms, delay_ms, fade_ms, late_pct, limit_ms):
+    """Average of spray_scale from t0 to t1, exactly (it is straight lines
+    between its corners). The loop moves by this over the time since its
+    last pass, so a start, a stop or the curve's ramp falling inside that
+    time is counted to the millisecond, not as if it happened at the end."""
+    if t1_ms <= t0_ms:
+        return spray_scale(t1_ms, delay_ms, fade_ms, late_pct, limit_ms)
+    eps = 1e-9
+    points = [t0_ms] + sorted(b for b in _spray_breaks(delay_ms, fade_ms, late_pct, limit_ms)
+                              if t0_ms < b < t1_ms) + [t1_ms]
+    area = 0.0
+    for a, b in zip(points, points[1:]):
+        fa = spray_scale(a + eps, delay_ms, fade_ms, late_pct, limit_ms)
+        fb = spray_scale(b - eps, delay_ms, fade_ms, late_pct, limit_ms)
+        area += (fa + fb) / 2.0 * (b - a)
+    return area / (t1_ms - t0_ms)
+
+
+def next_spray_change(t_ms, delay_ms, fade_ms, late_pct, limit_ms):
+    """Milliseconds until the spray's strength next changes (0 while the
+    curve is ramping, inf if it never will)."""
+    if fade_ms > 0 and late_pct != 100 and fade_ms <= t_ms < fade_ms + RAMP_MS:
+        return 0.0
+    later = [b - t_ms for b in _spray_breaks(delay_ms, fade_ms, late_pct, limit_ms)
+             if b > t_ms]
+    return min(later) if later else float("inf")
+
+
 def pull_tick(acc_x, acc_y, pull_x, pull_y, step_ms, dt_ms):
     """One pass of the pull loop: how far to move now.
 
@@ -132,6 +173,27 @@ def next_pixel_wait(acc_x, acc_y, pull_x, pull_y, step_ms):
     return best
 
 
+def spray_pixel_wait(acc_x, acc_y, pull_x, pull_y, step_ms, mult, t_ms, spray):
+    """Like next_pixel_wait, for a pull `t_ms` into a spray whose strength
+    may change before the next pixel (the start delay ending, the curve's
+    ramp, a stop): then it steps ahead 0.05 ms at a time to find when the
+    pixel is really due. It looks a little past MAX_PULL_WAIT_S, so that
+    pull_sleep never has to leave a sliver shorter than MIN_PULL_WAIT_S."""
+    k_now = mult * spray_scale(t_ms, *spray)
+    wait = next_pixel_wait(acc_x, acc_y, pull_x * k_now, pull_y * k_now, step_ms)
+    if next_spray_change(t_ms, *spray) >= wait:
+        return wait
+    # The pixel can come later than `wait` too (the pull getting weaker).
+    horizon = (MAX_PULL_WAIT_S + MIN_PULL_WAIT_S) * 1000.0
+    tau = 0.05
+    while tau < horizon:
+        moved = mult * spray_average(t_ms, t_ms + tau, *spray) * tau / step_ms
+        if abs(acc_x + pull_x * moved) >= 0.5 or abs(acc_y + pull_y * moved) >= 0.5:
+            return tau
+        tau += 0.05
+    return horizon
+
+
 def pull_sleep(wait_s):
     """How long to sleep while pulling when the next pixel is due in
     `wait_s` seconds: until just after it is due, so every pixel goes out
@@ -153,7 +215,7 @@ def pull_path(pull_x, pull_y, step_ms, seconds=1.0, tick_ms=1.0, fade_ms=0.0,
     points = [(0, 0)]
     for _ in range(int(round(seconds * 1000.0 / tick_ms))):
         t += tick_ms
-        k = mult * spray_scale(t, delay_ms, fade_ms, late_pct, limit_ms)
+        k = mult * spray_average(t - tick_ms, t, delay_ms, fade_ms, late_pct, limit_ms)
         dx, dy, acc_x, acc_y = pull_tick(acc_x, acc_y, pull_x * k, pull_y * k, step_ms,
                                          tick_ms)
         x += dx
@@ -733,11 +795,14 @@ class MacroWorker(threading.Thread):
             step = self.s.step_ms
             pull_ms += dt_ms
             s = self.s
-            k = s.mult() * spray_scale(pull_ms, s.delay_ms, s.fade_ms, s.late_pct, s.limit_ms)
-            pull_x, pull_y = s.pull_x * k, s.pull_y * k
-            sx, sy, acc_x, acc_y = pull_tick(acc_x, acc_y, pull_x, pull_y, step, dt_ms)
+            spray = (s.delay_ms, s.fade_ms, s.late_pct, s.limit_ms)
+            mult = s.mult()
+            k = mult * spray_average(pull_ms - dt_ms, pull_ms, *spray)
+            sx, sy, acc_x, acc_y = pull_tick(acc_x, acc_y, s.pull_x * k, s.pull_y * k,
+                                             step, dt_ms)
+            k_now = mult * spray_scale(pull_ms, *spray)  # strength from here on
 
-            if self.s.jitter:
+            if self.s.jitter and k_now > 0:  # not during the start delay or after a stop
                 jitter_ms += dt_ms
                 if jitter_ms >= next_jitter:
                     jitter_ms = 0.0
@@ -758,11 +823,8 @@ class MacroWorker(threading.Thread):
                     continue
             elif self.error.startswith("Macro error"):
                 self.error = ""
-            wait = next_pixel_wait(acc_x, acc_y, pull_x, pull_y, step)
-            later = s.mult() * spray_scale(pull_ms + wait, s.delay_ms, s.fade_ms,
-                                           s.late_pct, s.limit_ms)
-            if later != k:  # the spray changes before then: look often
-                wait = min(wait, MIN_PULL_WAIT_S * 1000.0)
+            wait = spray_pixel_wait(acc_x, acc_y, s.pull_x, s.pull_y, step, mult, pull_ms,
+                                    spray)
             time.sleep(pull_sleep(wait / 1000.0))
 
     def _poll_keys(self, down, held):
@@ -1498,7 +1560,7 @@ class App:
             box.config(command=apply)
             box.bind("<Return>", apply)
             box.bind("<FocusOut>", apply)
-            self.mult_boxes.append((var, get))
+            self.mult_boxes.append((var, get, put))
         row += 2 + len(entries)
         tk.Label(d, text="Window", bg=CARD, fg=TEXT, font=(FONT, 12, "bold")).grid(
             row=row, column=0, columnspan=2, sticky="w", pady=(16, 4))
@@ -1593,6 +1655,9 @@ class App:
         self._refresh_settings()
 
     def _close_settings(self):
+        for var, get, put in getattr(self, "mult_boxes", ()):
+            self._apply_mult(var, get, put)  # a value typed without Enter
+        self.mult_boxes = []
         self.s.capturing = None
         self.s.captured = None
         if self.settings_win is not None:

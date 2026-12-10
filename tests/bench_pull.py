@@ -9,6 +9,7 @@ screen moves. The buttons are "held" for 397 ms and "released" for
     py tests\\bench_pull.py               (idle, then with every CPU core busy)
     py tests\\bench_pull.py --seconds 3 --only idle
     py tests\\bench_pull.py --app --seconds 60 --only load
+    py tests\\bench_pull.py --spray      (with the spray features on, see SPRAY)
 
 --app runs the whole window (hidden, no tray icon, no HUD) instead of the
 macro thread alone, so the window's own timer and threads are measured
@@ -18,7 +19,8 @@ Meant for Windows. It also runs elsewhere (Windows calls stubbed), which
 is only good for checking the script itself.
 
 Results, per condition (pull = 11.5 px every 50 ms = 230 px/s):
-  first px     ms from pressing to the first pixel. Best possible: 2.2 ms
+  first px     ms from pressing to the first pixel. Best possible: 2.2 ms,
+               or as printed with --spray
                (the ideal path reaches half a pixel after 2.2 ms).
   late         ms each pixel comes after the ideal moment (pixel n is due
                when the ideal path reaches n - 0.5 px): mean / p99 / max.
@@ -48,6 +50,25 @@ RATE = PULL_Y / STEP_MS          # px per ms
 RELEASE_S, HOLD_S = 0.113, 0.397
 CYCLE_S = RELEASE_S + HOLD_S
 START_DELAY = 0.25
+# --spray: every spray feature on at once, all inside one 397 ms press:
+# 60 ms start delay, curve to 60% after 150 ms, stop after 350 ms, and a
+# 1.4x multiplier (sensitivity 1.4).
+SPRAY = {"delay_ms": 60.0, "fade_ms": 150.0, "late_pct": 60.0, "limit_ms": 350.0}
+SPRAY_SENS = 1.4
+
+
+def ideal_path(spray):
+    """Ideal (unrounded) position every 0.01 ms of a press, in px."""
+    import winstub  # noqa: F401
+    import ui
+    pos, out = 0.0, [0.0]
+    mult = SPRAY_SENS if spray else 1.0
+    for i in range(1, int(HOLD_S * 100000) + 400):
+        t = i / 100.0
+        k = mult * ui.spray_scale(t, **spray) if spray else 1.0
+        pos += RATE * k * 0.01
+        out.append(pos)
+    return out
 
 
 def _burn(stop_at):
@@ -77,7 +98,7 @@ def _pct(values, p):
     return values[min(len(values) - 1, int(round(p / 100.0 * (len(values) - 1))))]
 
 
-def run_condition(seconds, load, app_mode=False):
+def run_condition(seconds, load, app_mode=False, spray=None):
     import tkinter as tk
     import winstub  # noqa: F401  (does nothing on Windows)
     import macro as m
@@ -117,14 +138,19 @@ def run_condition(seconds, load, app_mode=False):
         if app_mode:
             ui.SETTINGS_PATH = os.path.join(tmp, "settings.json")
             with open(ui.SETTINGS_PATH, "w", encoding="utf-8") as f:
-                json.dump({"active": "Bench", "hud": False, "tray": False, "profiles": {
-                    "Bench": {"pull_x": 0.0, "pull_y": PULL_Y, "step_ms": STEP_MS,
-                              "jitter": False}}}, f)
+                profile = {"pull_x": 0.0, "pull_y": PULL_Y, "step_ms": STEP_MS,
+                           "jitter": False}
+                profile.update(spray or {})
+                json.dump({"active": "Bench", "hud": False, "tray": False,
+                           "sens": SPRAY_SENS if spray else 1.0,
+                           "profiles": {"Bench": profile}}, f)
             app = ui.App(root)  # starts its own macro thread
             worker = app.worker
         else:
             s = ui.Settings()
-            s.set(pull_x=0.0, pull_y=PULL_Y, step_ms=STEP_MS, jitter=False)
+            s.set(pull_x=0.0, pull_y=PULL_Y, step_ms=STEP_MS, jitter=False, **(spray or {}))
+            if spray:
+                s.set_sens(SPRAY_SENS)
             worker = ui.MacroWorker(s)
             worker.start()
         root.withdraw()  # like the app hidden in the tray / behind the game
@@ -147,10 +173,18 @@ def run_condition(seconds, load, app_mode=False):
         for p in procs:
             p.terminate()
         shutil.rmtree(tmp, ignore_errors=True)
-    return analyze(moves, rec.sleeps, clock["t0"], seconds, cpu)
+    return analyze(moves, rec.sleeps, clock["t0"], seconds, cpu, spray)
 
 
-def analyze(moves, sleeps, t0, seconds, cpu):
+def analyze(moves, sleeps, t0, seconds, cpu, spray=None):
+    import bisect
+    ideal = ideal_path(spray)  # px at every 0.01 ms
+
+    def due_ms(n):  # when the ideal path reaches pixel n - 0.5
+        return bisect.bisect_left(ideal, n - 0.5) / 100.0
+
+    def ideal_at(ms):
+        return ideal[min(len(ideal) - 1, int(ms * 100))]
     first, late, err_mean, err_max, speed = [], [], [], [], []
     hold_sleeps = []
     for k in range(int(seconds / CYCLE_S)):
@@ -165,14 +199,14 @@ def analyze(moves, sleeps, t0, seconds, cpu):
         for t, dy in seg:
             for _ in range(dy):
                 pos += 1
-                late.append((t - ts) * 1000.0 - (pos - 0.5) / RATE)
-        speed.append(pos / (RATE * HOLD_S * 1000.0))
+                late.append((t - ts) * 1000.0 - due_ms(pos))
+        speed.append(pos / ideal_at(HOLD_S * 1000.0))
         samples, idx, pos, t = [], 0, 0, ts
         while t < te:
             while idx < len(seg) and seg[idx][0] <= t:
                 pos += seg[idx][1]
                 idx += 1
-            samples.append(abs(pos - RATE * (t - ts) * 1000.0))
+            samples.append(abs(pos - ideal_at((t - ts) * 1000.0)))
             t += 0.00025
         err_mean.append(statistics.fmean(samples))
         err_max.append(max(samples))
@@ -180,6 +214,7 @@ def analyze(moves, sleeps, t0, seconds, cpu):
     hold_time = int(seconds / CYCLE_S) * HOLD_S
     return {
         "first_px_ms": [statistics.fmean(first), _pct(first, 100)] if first else None,
+        "first_best_ms": due_ms(1),
         "late_ms": [statistics.fmean(late), _pct(late, 99), max(late)] if late else None,
         "pos_err_px": [statistics.fmean(err_mean), max(err_max)] if err_mean else None,
         "speed_pct": statistics.fmean(speed) * 100.0 if speed else None,
@@ -208,12 +243,16 @@ def main():
     ap.add_argument("--only", choices=("idle", "load"), help="run one condition")
     ap.add_argument("--app", action="store_true", help="run the whole (hidden) window")
     ap.add_argument("--json", action="store_true", help="also print raw numbers")
+    ap.add_argument("--spray", action="store_true", help="turn every spray feature on")
     args = ap.parse_args()
+    spray = dict(SPRAY) if args.spray else None
     results = {}
     if args.only != "load":
-        results["idle"] = run_condition(args.seconds, load=False, app_mode=args.app)
+        results["idle"] = run_condition(args.seconds, False, args.app, spray)
     if args.only != "idle":
-        results["all cores busy"] = run_condition(args.seconds, load=True, app_mode=args.app)
+        results["all cores busy"] = run_condition(args.seconds, True, args.app, spray)
+    if results:
+        print(f"first px best possible: {next(iter(results.values()))['first_best_ms']:.2f} ms")
     for name, r in results.items():
         print(f"{name:>15}: {_fmt(r)}")
     if args.json:
