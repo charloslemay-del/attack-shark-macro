@@ -34,6 +34,11 @@ SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
 
 Y_MIN, Y_MAX = 0.0, 20.0
 X_MIN, X_MAX = -10.0, 10.0
+# Recoil curve: after `fade_ms` of pulling, the pull changes to `late_pct`
+# percent over RAMP_MS (0 ms = no curve, a flat pull).
+FADE_MIN, FADE_MAX, FADE_STEP = 0.0, 2000.0, 50.0
+LATE_MIN, LATE_MAX, LATE_STEP = 0.0, 200.0, 5.0
+RAMP_MS = 100.0
 PULL_STEP = 0.25
 MS_STEP = 10.0
 VK_F4 = 0x73
@@ -56,6 +61,18 @@ def _lr_rate(v):
     if abs(v) < 0.05:
         return "no sideways movement"
     return f"{abs(v):.1f} px/s {'left' if v < 0 else 'right'}"
+
+
+def curve_scale(t_ms, fade_ms, late_pct):
+    """How strong the pull is `t_ms` into a pull, as a factor of the
+    sliders: 1 until `fade_ms`, then a straight ramp over RAMP_MS to
+    `late_pct` percent. A `fade_ms` of 0 means no curve."""
+    if fade_ms <= 0 or t_ms <= fade_ms:
+        return 1.0
+    late = late_pct / 100.0
+    if t_ms >= fade_ms + RAMP_MS:
+        return late
+    return 1.0 + (late - 1.0) * (t_ms - fade_ms) / RAMP_MS
 
 
 def pull_tick(acc_x, acc_y, pull_x, pull_y, step_ms, dt_ms):
@@ -111,21 +128,33 @@ def pull_sleep(wait_s):
     return min(MAX_PULL_WAIT_S, wait_s - MIN_PULL_WAIT_S)
 
 
-def pull_path(pull_x, pull_y, step_ms, seconds=1.0, tick_ms=1.0):
+def pull_path(pull_x, pull_y, step_ms, seconds=1.0, tick_ms=1.0, fade_ms=0.0,
+              late_pct=100.0):
     """Where the cursor goes during a pull of `seconds`, one point per tick,
     starting at (0, 0). Jitter is left out (it is random)."""
     x = y = 0
     acc_x = acc_y = 0.0
+    t = 0.0
     points = [(0, 0)]
     for _ in range(int(round(seconds * 1000.0 / tick_ms))):
-        dx, dy, acc_x, acc_y = pull_tick(acc_x, acc_y, pull_x, pull_y, step_ms, tick_ms)
+        t += tick_ms
+        k = curve_scale(t, fade_ms, late_pct)
+        dx, dy, acc_x, acc_y = pull_tick(acc_x, acc_y, pull_x * k, pull_y * k, step_ms,
+                                         tick_ms)
         x += dx
         y += dy
         points.append((x, y))
     return points
 
 
-FIELDS = ("pull_x", "pull_y", "step_ms", "jitter")
+def preview_seconds(fade_ms):
+    """Long enough to show the whole curve: 1 s, or 0.5 s past the ramp."""
+    if fade_ms <= 0:
+        return 1.0
+    return max(1.0, math.ceil((fade_ms + RAMP_MS) / 100.0) / 10.0 + 0.5)
+
+
+FIELDS = ("pull_x", "pull_y", "step_ms", "jitter", "fade_ms", "late_pct")
 MAX_PROFILES = 5
 
 # ---------------------------------------------------------------- hotkeys
@@ -224,6 +253,8 @@ class Settings:
         self.pull_y = m.DEFAULT_PULL_Y
         self.step_ms = m.DEFAULT_STEP_MS
         self.jitter = False
+        self.fade_ms = 0.0     # 0 = no curve
+        self.late_pct = 100.0
 
     def _snapshot(self):
         return {k: getattr(self, k) for k in FIELDS}
@@ -233,12 +264,16 @@ class Settings:
         self.pull_y = float(data.get("pull_y", self.pull_y))
         self.step_ms = float(data.get("step_ms", self.step_ms))
         self.jitter = bool(data.get("jitter", self.jitter))
+        self.fade_ms = float(data.get("fade_ms", self.fade_ms))
+        self.late_pct = float(data.get("late_pct", self.late_pct))
         self._clamp_all()
 
     def _clamp_all(self):
         self.pull_y = round(_clamp(self.pull_y, Y_MIN, Y_MAX), 2)
         self.pull_x = round(_clamp(self.pull_x, X_MIN, X_MAX), 2)
         self.step_ms = round(_clamp(self.step_ms, m.MIN_STEP_MS, m.MAX_STEP_MS), 0)
+        self.fade_ms = round(_clamp(self.fade_ms, FADE_MIN, FADE_MAX), 0)
+        self.late_pct = round(_clamp(self.late_pct, LATE_MIN, LATE_MAX), 0)
 
     def bump(self):
         self.version += 1
@@ -398,7 +433,8 @@ class Settings:
         Raises ValueError/TypeError on junk such as text or NaN.
         """
         data = dict(data)
-        vals = {"pull_x": 0.0, "pull_y": m.DEFAULT_PULL_Y, "step_ms": m.DEFAULT_STEP_MS}
+        vals = {"pull_x": 0.0, "pull_y": m.DEFAULT_PULL_Y, "step_ms": m.DEFAULT_STEP_MS,
+                "fade_ms": 0.0, "late_pct": 100.0}
         for k in vals:
             if k in data:
                 vals[k] = float(data[k])
@@ -411,6 +447,8 @@ class Settings:
             "pull_y": round(_clamp(vals["pull_y"], Y_MIN, Y_MAX), 2),
             "step_ms": round(_clamp(vals["step_ms"], m.MIN_STEP_MS, m.MAX_STEP_MS), 0),
             "jitter": bool(data.get("jitter", False)),
+            "fade_ms": round(_clamp(vals["fade_ms"], FADE_MIN, FADE_MAX), 0),
+            "late_pct": round(_clamp(vals["late_pct"], LATE_MIN, LATE_MAX), 0),
         }
 
     def load(self):
@@ -579,6 +617,7 @@ class MacroWorker(threading.Thread):
         held = None  # key states while choosing a new key
         acc_x = acc_y = 0.0
         last = None
+        pull_ms = 0.0  # how long this pull has lasted, for the curve
         jitter_ms = 0.0
         next_jitter = 0.0
         blocked = False
@@ -599,6 +638,7 @@ class MacroWorker(threading.Thread):
             if not active:
                 acc_x = acc_y = 0.0
                 last = None
+                pull_ms = 0.0
                 jitter_ms = 0.0
                 time.sleep(ARMED_POLL_S if self.caps else STANDBY_POLL_S)
                 continue
@@ -610,8 +650,10 @@ class MacroWorker(threading.Thread):
             last = t
 
             step = self.s.step_ms
-            sx, sy, acc_x, acc_y = pull_tick(acc_x, acc_y, self.s.pull_x, self.s.pull_y,
-                                             step, dt_ms)
+            pull_ms += dt_ms
+            k = curve_scale(pull_ms, self.s.fade_ms, self.s.late_pct)
+            pull_x, pull_y = self.s.pull_x * k, self.s.pull_y * k
+            sx, sy, acc_x, acc_y = pull_tick(acc_x, acc_y, pull_x, pull_y, step, dt_ms)
 
             if self.s.jitter:
                 jitter_ms += dt_ms
@@ -634,7 +676,9 @@ class MacroWorker(threading.Thread):
                     continue
             elif self.error.startswith("Macro error"):
                 self.error = ""
-            wait = next_pixel_wait(acc_x, acc_y, self.s.pull_x, self.s.pull_y, step)
+            wait = next_pixel_wait(acc_x, acc_y, pull_x, pull_y, step)
+            if k != curve_scale(pull_ms + wait, self.s.fade_ms, self.s.late_pct):
+                wait = min(wait, MIN_PULL_WAIT_S * 1000.0)  # curve changing: look often
             time.sleep(pull_sleep(wait / 1000.0))
 
     def _poll_keys(self, down, held):
@@ -889,7 +933,7 @@ class App:
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
-        H = 782
+        H = 944
         c = self.c = tk.Canvas(root, width=W, height=H, bg=BG, highlightthickness=0, bd=0)
         c.pack()
         x1, x2 = PAD, W - PAD
@@ -975,15 +1019,40 @@ class App:
                                        center_fill=center))
             ry += 64
         # ---- live preview of one second of pulling
-        c.create_text(x1 + 20, sy2 - 62, text="Preview  \u00b7  1 s pull", anchor="w",
-                      fill=TEXT, font=(FONT, 9, "bold"))
+        self.preview_title = c.create_text(x1 + 20, sy2 - 62, text="", anchor="w",
+                                           fill=TEXT, font=(FONT, 9, "bold"))
         self.rate = c.create_text(x1 + 20, sy2 - 46, text="", anchor="nw", fill=MUTED,
                                   font=(FONT, 9))
         self.preview_box = (x2 - 20 - 150, sy2 - 76, x2 - 20, sy2 - 14)
         round_rect(c, *self.preview_box, 10, fill="#f6f7fb", outline=CARD_EDGE)
 
+        # ---- recoil curve card
+        cy1 = sy2 + 16
+        cy2 = cy1 + 146
+        card(c, x1, cy1, x2, cy2)
+        c.create_text(x1 + 20, cy1 + 18, text="Recoil curve", anchor="nw", fill=TEXT,
+                      font=(FONT, 12, "bold"))
+        c.create_text(x2 - 20, cy1 + 21, text="change the pull during a spray", anchor="ne",
+                      fill=MUTED, font=(FONT, 8))
+        curve_rows = [
+            ("Change after", FADE_MIN, FADE_MAX, FADE_STEP, self._on_fade),
+            ("Then pull at", LATE_MIN, LATE_MAX, LATE_STEP, self._on_late),
+        ]
+        ry = cy1 + 54
+        for j, (label, lo, hi, res, cmd) in enumerate(curve_rows):
+            i = len(self.values)
+            c.create_text(x1 + 20, ry, text=label, anchor="w", fill=TEXT, font=(FONT, 10))
+            self.values.append(c.create_text(x2 - 20, ry, text="", anchor="e", fill=ACCENT,
+                                             font=(FONT, 11, "bold"), tags=f"val{i}"))
+            c.tag_bind(f"val{i}", "<Double-Button-1>",
+                       lambda e, i=i, lab=label, lo=lo, hi=hi, cmd=cmd: self._type_value(i, lab, lo, hi, cmd))
+            c.tag_bind(f"val{i}", "<Enter>", lambda e: c.config(cursor="xterm"))
+            c.tag_bind(f"val{i}", "<Leave>", lambda e: c.config(cursor=""))
+            self.sliders.append(Slider(c, x1 + 28, ry + 24, (x2 - x1) - 56, lo, hi, res, cmd))
+            ry += 52
+
         # ---- bottom row: jitter + reset
-        by1, by2 = sy2 + 16, sy2 + 16 + 74
+        by1, by2 = cy2 + 16, cy2 + 16 + 74
         mid = (x1 + x2) / 2
         card(c, x1, by1, mid - 6, by2)
         c.create_text(x1 + 18, by1 + 22, text="Jitter", anchor="nw", fill=TEXT,
@@ -1175,7 +1244,8 @@ class App:
             self.s.use(names[index])
 
     def _type_value(self, i, label, lo, hi, cmd):
-        cur = (self.s.pull_y, self.s.pull_x, self.s.step_ms)[i]
+        cur = (self.s.pull_y, self.s.pull_x, self.s.step_ms, self.s.fade_ms,
+               self.s.late_pct)[i]
         v = simpledialog.askfloat(label, f"{label} ({lo:g} to {hi:g}):", initialvalue=cur,
                                   minvalue=lo, maxvalue=hi, parent=self.root)
         if v is not None:
@@ -1195,6 +1265,12 @@ class App:
     def _on_ms(self, v):
         self.s.set(step_ms=v)
 
+    def _on_fade(self, v):
+        self.s.set(fade_ms=v)
+
+    def _on_late(self, v):
+        self.s.set(late_pct=v)
+
     def _on_jitter(self, v):
         self.s.set(jitter=v)
 
@@ -1203,12 +1279,16 @@ class App:
 
     # --- live preview
     def _draw_preview(self):
-        """Draw the path of a 1 s pull with the current values, scaled to fit
-        the box. Dots mark every 100 ms, so spacing shows the speed."""
+        """Draw the path of a pull with the current values (1 s, or longer to
+        show the whole curve), scaled to fit the box. Dots mark every 100 ms,
+        so spacing shows the speed."""
         c, s = self.c, self.s
         c.delete("preview")
         bx1, by1, bx2, by2 = self.preview_box
-        pts = pull_path(s.pull_x, s.pull_y, s.step_ms)
+        secs = preview_seconds(s.fade_ms)
+        c.itemconfig(self.preview_title, text=f"Preview  \u00b7  {secs:g} s pull")
+        pts = pull_path(s.pull_x, s.pull_y, s.step_ms, seconds=secs, fade_ms=s.fade_ms,
+                        late_pct=s.late_pct)
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         w, h = max(xs) - min(xs), max(ys) - min(ys)
@@ -1398,11 +1478,14 @@ class App:
         s, c, w = self.s, self.c, self.worker
         if s.version != self.seen_version:
             self.seen_version = s.version
-            for sl, v in zip(self.sliders, (s.pull_y, s.pull_x, s.step_ms)):
+            for sl, v in zip(self.sliders, (s.pull_y, s.pull_x, s.step_ms, s.fade_ms,
+                                            s.late_pct)):
                 sl.set(v)
             c.itemconfig(self.values[0], text=f"{s.pull_y:.2f}")
             c.itemconfig(self.values[1], text=_lr(s.pull_x))
             c.itemconfig(self.values[2], text=f"{s.step_ms:.0f} ms")
+            c.itemconfig(self.values[3], text=f"{s.fade_ms:.0f} ms" if s.fade_ms else "off")
+            c.itemconfig(self.values[4], text=f"{s.late_pct:.0f}%")
             per_s = 1000.0 / s.step_ms
             c.itemconfig(self.rate, text=f"About {s.pull_y * per_s:.1f} px/s down\n"
                                          f"{_lr_rate(s.pull_x * per_s)}")
