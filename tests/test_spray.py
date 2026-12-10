@@ -12,19 +12,26 @@ import ui
 from fakes import patch
 
 
-class SprayScaleTest(unittest.TestCase):
+class SprayGateTest(unittest.TestCase):
+    """No pull during the start delay or after the stop."""
+
+    def scale(self, t, delay_ms=0, limit_ms=0, curve=()):
+        return ui.Spray(0, 10, 10, delay_ms=delay_ms, limit_ms=limit_ms,
+                        curve=curve).rate(t)[1]
+
     def test_nothing_during_the_start_delay(self):
-        self.assertEqual(ui.spray_scale(0, 80, 0, 100, 0), 0.0)
-        self.assertEqual(ui.spray_scale(79.9, 80, 0, 100, 0), 0.0)
-        self.assertEqual(ui.spray_scale(80, 80, 0, 100, 0), 1.0)
+        self.assertEqual(self.scale(0, delay_ms=80), 0.0)
+        self.assertEqual(self.scale(79.9, delay_ms=80), 0.0)
+        self.assertEqual(self.scale(80, delay_ms=80), 1.0)
 
     def test_nothing_after_the_limit(self):
-        self.assertEqual(ui.spray_scale(1999, 0, 0, 100, 2000), 1.0)
-        self.assertEqual(ui.spray_scale(2000, 0, 0, 100, 2000), 0.0)
-        self.assertEqual(ui.spray_scale(99999, 0, 0, 100, 0), 1.0)  # 0 = no limit
+        self.assertEqual(self.scale(1999, limit_ms=2000), 1.0)
+        self.assertEqual(self.scale(2000, limit_ms=2000), 0.0)
+        self.assertEqual(self.scale(99999), 1.0)  # 0 = no limit
 
     def test_curve_still_applies_in_between(self):
-        self.assertAlmostEqual(ui.spray_scale(900, 50, 300, 40, 2000), 0.4)
+        self.assertAlmostEqual(
+            self.scale(900, delay_ms=50, limit_ms=2000, curve=ui.curve_from_fade(300, 40)), 0.4)
 
 
 class SprayPathTest(unittest.TestCase):
@@ -50,10 +57,10 @@ class SprayPathTest(unittest.TestCase):
                          ui.pull_path(-1.25, 11.5, 50))
 
     def test_preview_covers_the_limit(self):
-        self.assertEqual(ui.preview_seconds(0, 0), 1.0)
-        self.assertEqual(ui.preview_seconds(0, 600), 1.1)
-        self.assertEqual(ui.preview_seconds(0, 3000), 3.5)
-        self.assertEqual(ui.preview_seconds(1000, 600), 1.6)
+        self.assertEqual(ui.preview_seconds(0), 1.0)
+        self.assertEqual(ui.preview_seconds(600), 1.1)
+        self.assertEqual(ui.preview_seconds(3000), 3.5)
+        self.assertEqual(ui.preview_seconds(600, ui.curve_from_fade(1000, 40)), 1.6)
 
 
 class SprayLoopTest(unittest.TestCase):
@@ -74,10 +81,9 @@ class SprayLoopTest(unittest.TestCase):
             s.next_scope(2)
         for kw in (dict(pull_x=-1.25, pull_y=11.5, step_ms=50, delay_ms=80, limit_ms=900),
                    dict(pull_x=0, pull_y=5, step_ms=50, delay_ms=0, limit_ms=0,
-                        fade_ms=300, late_pct=60)):
+                        curve=ui.curve_from_fade(300, 60))):
             s, inp, _ = self.run_loop(1.5, scoped, **kw)
-            end = ui.pull_path(kw["pull_x"], kw["pull_y"], 50, seconds=1.5,
-                               fade_ms=s.fade_ms, late_pct=s.late_pct,
+            end = ui.pull_path(kw["pull_x"], kw["pull_y"], 50, seconds=1.5, curve=s.curve,
                                delay_ms=s.delay_ms, limit_ms=s.limit_ms, mult=s.mult())[-1]
             got = inp.total()
             self.assertAlmostEqual(s.mult(), 1.8)
@@ -194,23 +200,16 @@ class SprayPrecisionTest(unittest.TestCase):
     """Every pixel on time through the whole spray, also where it starts,
     ramps and stops between two passes of the loop."""
 
-    def test_average_is_exact_across_corners(self):
-        # Half of 0..10 ms is start delay: average 0.5.
-        self.assertAlmostEqual(ui.spray_average(0, 10, 5, 0, 100, 0), 0.5)
+    def test_distance_is_exact_across_corners(self):
+        def moved(t0, t1, **kw):
+            return ui.Spray(0, 1, 1, **kw).moved(t0, t1)[1]
+        # Half of 0..10 ms is start delay: 5 px at 1 px/ms.
+        self.assertAlmostEqual(moved(0, 10, delay_ms=5), 5.0)
         # Stop at 8 ms: 3 of the 5 ms pull.
-        self.assertAlmostEqual(ui.spray_average(5, 10, 0, 0, 100, 8), 0.6)
-        # Whole ramp from 1 to 0.5: average 0.75.
-        self.assertAlmostEqual(ui.spray_average(100, 100 + ui.RAMP_MS, 0, 100, 50, 0), 0.75)
-        self.assertEqual(ui.spray_average(7, 7, 5, 0, 100, 0), 1.0)
-
-    def test_next_change(self):
-        sp = (60, 150, 60, 350)
-        self.assertEqual(ui.next_spray_change(0, *sp), 60)
-        self.assertEqual(ui.next_spray_change(100, *sp), 50)
-        self.assertEqual(ui.next_spray_change(200, *sp), 0.0)  # ramping
-        self.assertEqual(ui.next_spray_change(300, *sp), 50)
-        self.assertEqual(ui.next_spray_change(400, *sp), float("inf"))
-        self.assertEqual(ui.next_spray_change(10, 0, 0, 100, 0), float("inf"))
+        self.assertAlmostEqual(moved(5, 10, limit_ms=8), 3.0)
+        # Whole ramp from 1 to 0.5 over 100 ms: 75 px.
+        self.assertAlmostEqual(moved(100, 200, curve=ui.curve_from_fade(100, 50)), 75.0)
+        self.assertEqual(moved(7, 7, delay_ms=5), 0.0)
 
     def run_spray(self, overhead=0.0):
         import bisect

@@ -10,6 +10,7 @@ screen moves. The buttons are "held" for 397 ms and "released" for
     py tests\\bench_pull.py --seconds 3 --only idle
     py tests\\bench_pull.py --app --seconds 60 --only load
     py tests\\bench_pull.py --spray      (with the spray features on, see SPRAY)
+    py tests\\bench_pull.py --pattern    (a busy recoil pattern, see PATTERN; 1 s presses)
 
 --app runs the whole window (hidden, no tray icon, no HUD) instead of the
 macro thread alone, so the window's own timer and threads are measured
@@ -53,20 +54,27 @@ START_DELAY = 0.25
 # --spray: every spray feature on at once, all inside one 397 ms press:
 # 60 ms start delay, curve to 60% after 150 ms, stop after 350 ms, and a
 # 1.4x multiplier (sensitivity 1.4).
-SPRAY = {"delay_ms": 60.0, "fade_ms": 150.0, "late_pct": 60.0, "limit_ms": 350.0}
+SPRAY = {"delay_ms": 60.0, "limit_ms": 350.0,
+         "curve": ((0.0, 100.0), (150.0, 100.0), (250.0, 60.0))}
 SPRAY_SENS = 1.4
+# --pattern: a recoil pattern that never stays the same for long: strength
+# up and down and a sideways part that turns twice, over a 1 s spray.
+PATTERN = {"delay_ms": 30.0, "limit_ms": 1000.0,
+           "curve": ((0.0, 120.0), (120.0, 100.0), (300.0, 70.0), (500.0, 90.0),
+                     (800.0, 60.0)),
+           "drift": ((0.0, 0.0), (200.0, 1.5), (450.0, -1.5), (700.0, 1.0))}
 
 
-def ideal_path(spray):
-    """Ideal (unrounded) position every 0.01 ms of a press, in px."""
+def ideal_path(spray, axis=1):
+    """Ideal (unrounded) position every 0.01 ms of a press, in px, on one
+    axis (1 = down, 0 = sideways)."""
     import winstub  # noqa: F401
     import ui
-    pos, out = 0.0, [0.0]
     mult = SPRAY_SENS if spray else 1.0
+    sp = ui.Spray(0.0, PULL_Y, STEP_MS, mult, **(spray or {}))
+    pos, out = 0.0, [0.0]
     for i in range(1, int(HOLD_S * 100000) + 400):
-        t = i / 100.0
-        k = mult * ui.spray_scale(t, **spray) if spray else 1.0
-        pos += RATE * k * 0.01
+        pos += sp.moved((i - 1) / 100.0, i / 100.0)[axis]
         out.append(pos)
     return out
 
@@ -179,6 +187,7 @@ def run_condition(seconds, load, app_mode=False, spray=None):
 def analyze(moves, sleeps, t0, seconds, cpu, spray=None):
     import bisect
     ideal = ideal_path(spray)  # px at every 0.01 ms
+    ideal_x = ideal_path(spray, axis=0) if spray and spray.get("drift") else None
 
     def due_ms(n):  # when the ideal path reaches pixel n - 0.5
         return bisect.bisect_left(ideal, n - 0.5) / 100.0
@@ -186,11 +195,25 @@ def analyze(moves, sleeps, t0, seconds, cpu, spray=None):
     def ideal_at(ms):
         return ideal[min(len(ideal) - 1, int(ms * 100))]
     first, late, err_mean, err_max, speed = [], [], [], [], []
+    xerr_mean, xerr_max = [], []
     hold_sleeps = []
     for k in range(int(seconds / CYCLE_S)):
         ts = t0 + k * CYCLE_S + RELEASE_S
         te = ts + HOLD_S
         seg = [(t, dy) for t, _dx, dy in moves if ts <= t < te + 0.002]
+        if ideal_x is not None:
+            xs = [(t, dx) for t, dx, _dy in moves if ts <= t < te + 0.002]
+            samples, idx, pos, t = [], 0, 0, ts
+            while t < te:
+                while idx < len(xs) and xs[idx][0] <= t:
+                    pos += xs[idx][1]
+                    idx += 1
+                samples.append(abs(pos - ideal_x[min(len(ideal_x) - 1,
+                                                     int((t - ts) * 100000))]))
+                t += 0.00025
+            if samples:
+                xerr_mean.append(statistics.fmean(samples))
+                xerr_max.append(max(samples))
         hold_sleeps += [sl for sl in sleeps if ts <= sl[0] < te]
         if not seg:
             continue
@@ -217,6 +240,7 @@ def analyze(moves, sleeps, t0, seconds, cpu, spray=None):
         "first_best_ms": due_ms(1),
         "late_ms": [statistics.fmean(late), _pct(late, 99), max(late)] if late else None,
         "pos_err_px": [statistics.fmean(err_mean), max(err_max)] if err_mean else None,
+        "side_err_px": [statistics.fmean(xerr_mean), max(xerr_max)] if xerr_mean else None,
         "speed_pct": statistics.fmean(speed) * 100.0 if speed else None,
         "overshoot_ms": [statistics.fmean(over), _pct(over, 99), max(over)] if over else None,
         "wakes_per_s": len(hold_sleeps) / hold_time if hold_time else None,
@@ -231,7 +255,10 @@ def _fmt(r):
     fp, lt, pe, ov = r["first_px_ms"], r["late_ms"], r["pos_err_px"], r["overshoot_ms"]
     return (f"first px {f(fp[0])} (max {f(fp[1])}) ms | "
             f"late {f(lt[0])}/{f(lt[1])}/{f(lt[2])} ms | "
-            f"pos err {f(pe[0])}/{f(pe[1])} px | speed {f(r['speed_pct'], 1)}% | "
+            f"pos err {f(pe[0])}/{f(pe[1])} px | "
+            + (f"side err {f(r['side_err_px'][0])}/{f(r['side_err_px'][1])} px | "
+               if r.get("side_err_px") else "")
+            + f"speed {f(r['speed_pct'], 1)}% | "
             f"overshoot {f(ov[0])}/{f(ov[1])}/{f(ov[2])} ms | "
             f"wakes/s {f(r['wakes_per_s'], 0)} | cpu {f(r['cpu_pct'], 1)}% | "
             f"{r['presses']} presses")
@@ -244,8 +271,14 @@ def main():
     ap.add_argument("--app", action="store_true", help="run the whole (hidden) window")
     ap.add_argument("--json", action="store_true", help="also print raw numbers")
     ap.add_argument("--spray", action="store_true", help="turn every spray feature on")
+    ap.add_argument("--pattern", action="store_true",
+                    help="a busy recoil pattern with a sideways part, 1 s presses")
     args = ap.parse_args()
     spray = dict(SPRAY) if args.spray else None
+    if args.pattern:
+        global HOLD_S, CYCLE_S
+        spray, HOLD_S = dict(PATTERN), 1.1
+        CYCLE_S = RELEASE_S + HOLD_S
     results = {}
     if args.only != "load":
         results["idle"] = run_condition(args.seconds, False, args.app, spray)

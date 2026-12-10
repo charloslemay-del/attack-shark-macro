@@ -10,6 +10,8 @@ Only uses the Python standard library (tkinter), so PyInstaller builds it
 without extra packages.
 """
 
+import bisect
+import functools
 import json
 import math
 import os
@@ -34,15 +36,22 @@ SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
 
 Y_MIN, Y_MAX = 0.0, 20.0
 X_MIN, X_MAX = -10.0, 10.0
-# Recoil curve: after `fade_ms` of pulling, the pull changes to `late_pct`
-# percent over RAMP_MS (0 ms = no curve, a flat pull).
-FADE_MIN, FADE_MAX, FADE_STEP = 0.0, 2000.0, 50.0
-LATE_MIN, LATE_MAX, LATE_STEP = 0.0, 200.0, 5.0
-RAMP_MS = 100.0
+# Recoil pattern, per profile: two lists of (ms into the spray, value)
+# points, joined by straight lines. Before the first point its value
+# holds, after the last point the last value holds.
+#   curve: pull strength in % of the sliders (100 = as set). () = 100%.
+#   drift: sideways pull added to the Horizontal slider, in the same units
+#          (px per step, negative = left). () = none.
+PATTERN_T_MAX, PATTERN_T_STEP = 5000.0, 10.0
+PATTERN_MAX_POINTS = 12
+STRENGTH_MIN, STRENGTH_MAX, STRENGTH_STEP = 0.0, 200.0, 5.0
 # Spray: no pull for the first `delay_ms` after you start firing, and none
 # after `limit_ms` (0 = no limit), e.g. about when the magazine is empty.
 DELAY_MIN, DELAY_MAX, DELAY_STEP = 0.0, 500.0, 10.0
 LIMIT_MIN, LIMIT_MAX, LIMIT_STEP = 0.0, 5000.0, 100.0
+# The 3 px per move safety cap keeps up with about this much (px/s) even
+# when Windows wakes the pull thread late; faster settings fall short.
+SAFE_SPEED = 1000.0
 # Multipliers for every profile: sensitivity, and one per scope zoom.
 MULT_MIN, MULT_MAX, MULT_STEP = 0.25, 4.0, 0.05
 SCOPES = ("1x", "2x", "3x", "4x", "6x")
@@ -70,65 +79,7 @@ def _lr_rate(v):
     return f"{abs(v):.1f} px/s {'left' if v < 0 else 'right'}"
 
 
-def curve_scale(t_ms, fade_ms, late_pct):
-    """How strong the pull is `t_ms` into a pull, as a factor of the
-    sliders: 1 until `fade_ms`, then a straight ramp over RAMP_MS to
-    `late_pct` percent. A `fade_ms` of 0 means no curve."""
-    if fade_ms <= 0 or t_ms <= fade_ms:
-        return 1.0
-    late = late_pct / 100.0
-    if t_ms >= fade_ms + RAMP_MS:
-        return late
-    return 1.0 + (late - 1.0) * (t_ms - fade_ms) / RAMP_MS
-
-
-def spray_scale(t_ms, delay_ms, fade_ms, late_pct, limit_ms):
-    """Pull factor `t_ms` after you started firing: 0 during the start
-    delay and after the limit (if any), otherwise the curve."""
-    if t_ms < delay_ms or (limit_ms > 0 and t_ms >= limit_ms):
-        return 0.0
-    return curve_scale(t_ms, fade_ms, late_pct)
-
-
-def _spray_breaks(delay_ms, fade_ms, late_pct, limit_ms):
-    """Times (ms into a pull) where spray_scale has a corner or a step.
-    Between two of them it is a straight line."""
-    breaks = []
-    if delay_ms > 0:
-        breaks.append(delay_ms)
-    if fade_ms > 0 and late_pct != 100:
-        breaks += [fade_ms, fade_ms + RAMP_MS]
-    if limit_ms > 0:
-        breaks.append(limit_ms)
-    return breaks
-
-
-def spray_average(t0_ms, t1_ms, delay_ms, fade_ms, late_pct, limit_ms):
-    """Average of spray_scale from t0 to t1, exactly (it is straight lines
-    between its corners). The loop moves by this over the time since its
-    last pass, so a start, a stop or the curve's ramp falling inside that
-    time is counted to the millisecond, not as if it happened at the end."""
-    if t1_ms <= t0_ms:
-        return spray_scale(t1_ms, delay_ms, fade_ms, late_pct, limit_ms)
-    eps = 1e-9
-    points = [t0_ms] + sorted(b for b in _spray_breaks(delay_ms, fade_ms, late_pct, limit_ms)
-                              if t0_ms < b < t1_ms) + [t1_ms]
-    area = 0.0
-    for a, b in zip(points, points[1:]):
-        fa = spray_scale(a + eps, delay_ms, fade_ms, late_pct, limit_ms)
-        fb = spray_scale(b - eps, delay_ms, fade_ms, late_pct, limit_ms)
-        area += (fa + fb) / 2.0 * (b - a)
-    return area / (t1_ms - t0_ms)
-
-
-def next_spray_change(t_ms, delay_ms, fade_ms, late_pct, limit_ms):
-    """Milliseconds until the spray's strength next changes (0 while the
-    curve is ramping, inf if it never will)."""
-    if fade_ms > 0 and late_pct != 100 and fade_ms <= t_ms < fade_ms + RAMP_MS:
-        return 0.0
-    later = [b - t_ms for b in _spray_breaks(delay_ms, fade_ms, late_pct, limit_ms)
-             if b > t_ms]
-    return min(later) if later else float("inf")
+DRIFT_MIN, DRIFT_MAX, DRIFT_STEP = X_MIN, X_MAX, PULL_STEP
 
 
 def pull_tick(acc_x, acc_y, pull_x, pull_y, step_ms, dt_ms):
@@ -158,11 +109,14 @@ STANDBY_POLL_S = 0.015   # not armed
 MAX_PULL_WAIT_S = 0.005  # while pulling, wake at least this often
 MIN_PULL_WAIT_S = 0.001  # ... and at most this often
 WAKE_MARGIN_S = 0.00005  # wake just after a pixel is due, not just before
+# How far ahead (ms) the loop looks for the next pixel. A pixel due later
+# than this is found on a later pass; pull_sleep never leaves a sliver.
+PIXEL_HORIZON_MS = (MAX_PULL_WAIT_S + MIN_PULL_WAIT_S) * 1000.0
 
 
 def next_pixel_wait(acc_x, acc_y, pull_x, pull_y, step_ms):
-    """Milliseconds until pull_tick will next move a whole pixel (inf if
-    it never will at these settings)."""
+    """Milliseconds until pull_tick will next move a whole pixel at a
+    steady pull (inf if it never will at these settings)."""
     best = float("inf")
     for acc, pull in ((acc_x, pull_x), (acc_y, pull_y)):
         rate = pull / step_ms  # px per ms
@@ -173,38 +127,158 @@ def next_pixel_wait(acc_x, acc_y, pull_x, pull_y, step_ms):
     return best
 
 
-def spray_pixel_wait(acc_x, acc_y, pull_x, pull_y, step_ms, mult, t_ms, spray):
-    """Like next_pixel_wait, for a pull `t_ms` into a spray whose strength
-    may change before the next pixel (the start delay ending, the curve's
-    ramp, a stop). Then it finds when the pixel is really due by halving
-    the time range (the distance pulled only ever grows, so this is exact
-    to ~0.01 ms in 10 steps). It looks a little past MAX_PULL_WAIT_S, so
-    that pull_sleep never has to leave a sliver shorter than
-    MIN_PULL_WAIT_S."""
-    k_now = mult * spray_scale(t_ms, *spray)
-    wait = next_pixel_wait(acc_x, acc_y, pull_x * k_now, pull_y * k_now, step_ms)
-    if next_spray_change(t_ms, *spray) >= wait:
-        return wait
-    # Toward the pull: how close each axis is to its next whole pixel.
-    axes = [(acc * (1 if pull > 0 else -1), abs(pull))
-            for acc, pull in ((acc_x, pull_x), (acc_y, pull_y)) if pull]
-
-    def due(tau):
-        moved = mult * spray_average(t_ms, t_ms + tau, *spray) * tau / step_ms
-        return any(acc + pull * moved >= 0.5 for acc, pull in axes)
-
-    # The pixel can come later than `wait` too (the pull getting weaker).
-    hi = (MAX_PULL_WAIT_S + MIN_PULL_WAIT_S) * 1000.0
-    if not axes or not due(hi):
-        return hi
-    lo = 0.0
-    for _ in range(10):
-        mid = (lo + hi) / 2.0
-        if due(mid):
-            hi = mid
+def _cross(acc, v, slope, span):
+    """First moment s (0..span ms) when acc + v*s + slope*s*s/2 gets to
+    0.5 going up or to -0.5 going down: when pull_tick moves a pixel on
+    an axis whose speed is v px/ms, changing by `slope` px/ms per ms.
+    None if it doesn't within `span`."""
+    best = None
+    for target, sign in ((0.5, 1.0), (-0.5, -1.0)):
+        c = acc - target
+        if abs(slope) < 1e-12:
+            roots = (-c / v,) if v * sign > 0 else ()
         else:
-            lo = mid
-    return hi
+            disc = v * v - 2.0 * slope * c
+            if disc < 0:
+                continue
+            r = math.sqrt(disc)
+            roots = ((-v - r) / slope, (-v + r) / slope)
+        for s in roots:
+            # Only a crossing in the right direction counts (not a touch).
+            if -1e-9 <= s <= span and (v + slope * s) * sign > 0:
+                s = max(0.0, s)
+                if best is None or s < best:
+                    best = s
+    return best
+
+
+def curve_from_fade(fade_ms, late_pct, ramp_ms=100.0):
+    """The recoil curve of older versions ("change after" `fade_ms`, "then
+    pull at" `late_pct`, over a 100 ms ramp) as pattern points."""
+    if fade_ms <= 0 or late_pct == 100:
+        return ()
+    fade_ms = float(fade_ms)
+    return ((0.0, 100.0), (fade_ms, 100.0), (fade_ms + ramp_ms, float(late_pct)))
+
+
+def _interp(points, times, t, default):
+    """Value of a pattern (straight lines between points) at t ms."""
+    if not points:
+        return default
+    i = bisect.bisect_right(times, t)
+    if i == 0:
+        return points[0][1]
+    if i == len(points):
+        return points[-1][1]
+    (t0, v0), (t1, v1) = points[i - 1], points[i]
+    return v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+
+
+class Spray:
+    """The pull's speed at every moment of a spray, in px per ms on each
+    axis: the sliders x the multiplier x the strength curve, plus the
+    sideways drift; none before the start delay or after the stop.
+
+    It is a straight line between `breaks` (the pattern's points, the
+    delay and the stop), so the distance moved between any two moments
+    is exact, and so is the moment the next whole pixel is due. The macro
+    and the preview both use it, so the preview shows what the macro does.
+    """
+
+    def __init__(self, pull_x, pull_y, step_ms, mult=1.0, delay_ms=0.0, limit_ms=0.0,
+                 curve=(), drift=()):
+        k = mult / step_ms
+        self.vx, self.vy, self.vd = pull_x * k, pull_y * k, k
+        self.delay, self.limit = float(delay_ms), float(limit_ms)
+        self.curve, self.drift = tuple(curve), tuple(drift)
+        self._ct = [p[0] for p in self.curve]
+        self._dt = [p[0] for p in self.drift]
+        b = set(self._ct) | set(self._dt) | {self.delay, self.limit}
+        self.breaks = sorted(x for x in b if x > 0)
+        # No break at all: the same speed the whole time (the common case,
+        # also a pattern of one point, say 80% from the start).
+        self.steady = not self.breaks
+        self.sx, self.sy = self.rate(0.0)
+
+    def is_open(self, t):
+        """True between the start delay and the stop."""
+        return t >= self.delay and not 0 < self.limit <= t
+
+    def strength(self, t):
+        return _interp(self.curve, self._ct, t, 100.0) / 100.0
+
+    def side(self, t):
+        return _interp(self.drift, self._dt, t, 0.0)
+
+    def rate(self, t):
+        """(x, y) speed in px per ms at t ms into the spray."""
+        if not self.is_open(t):
+            return 0.0, 0.0
+        k = self.strength(t)
+        return self.vx * k + self.vd * self.side(t), self.vy * k
+
+    def _segments(self, t0, t1):
+        """(a, b) pieces of t0..t1 without a break inside."""
+        i = bisect.bisect_right(self.breaks, t0)
+        a = t0
+        while i < len(self.breaks) and self.breaks[i] < t1:
+            yield a, self.breaks[i]
+            a = self.breaks[i]
+            i += 1
+        yield a, t1
+
+    def _line(self, a, b):
+        """Speed at the start of a piece and how fast it changes, per axis:
+        ((vx, slope_x), (vy, slope_y))."""
+        h = (b - a) / 4.0
+        x1, y1 = self.rate(a + h)
+        x3, y3 = self.rate(b - h)
+        sx, sy = (x3 - x1) / (2 * h), (y3 - y1) / (2 * h)
+        return (x1 - sx * h, sx), (y1 - sy * h, sy)
+
+    def moved(self, t0, t1):
+        """How far (x, y px, unrounded) the pull goes from t0 to t1 ms."""
+        if t1 <= t0:
+            return 0.0, 0.0
+        if self.steady:
+            d = t1 - t0
+            return self.sx * d, self.sy * d
+        mx = my = 0.0
+        for a, b in self._segments(t0, t1):
+            rx, ry = self.rate((a + b) / 2.0)  # a straight line: the middle is the average
+            mx += rx * (b - a)
+            my += ry * (b - a)
+        return mx, my
+
+    def pixel_wait(self, acc_x, acc_y, t, horizon=PIXEL_HORIZON_MS):
+        """Milliseconds until pull_tick will move a whole pixel, `t` ms into
+        the spray with leftover fractions acc_x/acc_y. Exact even when the
+        speed changes first (the delay ending, a ramp, a stop). inf if not
+        within `horizon`."""
+        if not -0.5 <= acc_x < 0.5 or not -0.5 <= acc_y < 0.5:
+            return 0.0  # a backlog past the cap: due now
+        if self.steady:
+            w = next_pixel_wait(acc_x, acc_y, self.sx, self.sy, 1.0)
+            return w if w <= horizon else float("inf")
+        for a, b in self._segments(t, t + horizon):
+            (vx, sx), (vy, sy) = self._line(a, b)
+            span = b - a
+            found = [s for s in (_cross(acc_x, vx, sx, span), _cross(acc_y, vy, sy, span))
+                     if s is not None]
+            if found:
+                return a - t + min(found)
+            acc_x += vx * span + sx * span * span / 2.0
+            acc_y += vy * span + sy * span * span / 2.0
+        return float("inf")
+
+    def peak(self):
+        """Fastest speed on either axis during the spray, in px per second."""
+        best = 0.0
+        for b in [0.0] + self.breaks:
+            for t in (b - 1e-6, b):
+                if t >= 0:
+                    best = max(best, *(abs(v) for v in self.rate(t)))
+        return best * 1000.0
 
 
 def pull_sleep(wait_s):
@@ -218,36 +292,57 @@ def pull_sleep(wait_s):
     return min(MAX_PULL_WAIT_S, wait_s - MIN_PULL_WAIT_S)
 
 
-def pull_path(pull_x, pull_y, step_ms, seconds=1.0, tick_ms=1.0, fade_ms=0.0,
-              late_pct=100.0, delay_ms=0.0, limit_ms=0.0, mult=1.0):
+def pull_path(pull_x, pull_y, step_ms, seconds=1.0, tick_ms=1.0, mult=1.0, delay_ms=0.0,
+              limit_ms=0.0, curve=(), drift=()):
     """Where the cursor goes during a pull of `seconds`, one point per tick,
     starting at (0, 0). Jitter is left out (it is random)."""
+    spray = Spray(pull_x, pull_y, step_ms, mult, delay_ms, limit_ms, curve, drift)
     x = y = 0
     acc_x = acc_y = 0.0
     t = 0.0
     points = [(0, 0)]
     for _ in range(int(round(seconds * 1000.0 / tick_ms))):
+        mx, my = spray.moved(t, t + tick_ms)
         t += tick_ms
-        k = mult * spray_average(t - tick_ms, t, delay_ms, fade_ms, late_pct, limit_ms)
-        dx, dy, acc_x, acc_y = pull_tick(acc_x, acc_y, pull_x * k, pull_y * k, step_ms,
-                                         tick_ms)
+        dx, dy, acc_x, acc_y = pull_tick(acc_x, acc_y, mx, my, 1.0, 1.0)
         x += dx
         y += dy
         points.append((x, y))
     return points
 
 
-def preview_seconds(fade_ms, limit_ms=0.0):
-    """Long enough to show the whole spray: 1 s, or 0.5 s past the end of
-    the curve's ramp or the spray limit, whichever is later."""
-    end = max(fade_ms + RAMP_MS if fade_ms > 0 else 0.0, limit_ms)
+def preview_seconds(limit_ms=0.0, curve=(), drift=(), delay_ms=0.0):
+    """Long enough to show the whole spray: 1 s, or 0.5 s past the last
+    pattern point, the stop or the start delay, whichever is later."""
+    end = max([limit_ms, delay_ms] + [p[0] for p in curve] + [p[0] for p in drift])
     if end <= 0:
         return 1.0
     return max(1.0, math.ceil(end / 100.0) / 10.0 + 0.5)
 
 
-FIELDS = ("pull_x", "pull_y", "step_ms", "jitter", "fade_ms", "late_pct", "delay_ms",
-          "limit_ms")
+def clean_pattern(points, lo, hi, snap):
+    """Pattern points as a sorted tuple of (ms, value) in range, at most
+    PATTERN_MAX_POINTS, a point at 0 ms first, and none closer than
+    PATTERN_T_STEP. Raises ValueError/TypeError on junk (text, NaN)."""
+    if isinstance(points, (str, bytes, dict)):
+        raise TypeError("a pattern is a list of [ms, value] points")
+    found = {}
+    for p in points:
+        t, v = p
+        if isinstance(t, bool) or isinstance(v, bool):
+            raise TypeError("pattern point is not a number")
+        t, v = float(t), float(v)
+        if not (math.isfinite(t) and math.isfinite(v)):
+            raise ValueError("pattern point is not a number")
+        t = round(_clamp(t, 0.0, PATTERN_T_MAX) / PATTERN_T_STEP) * PATTERN_T_STEP
+        found.setdefault(t, round(round(_clamp(v, lo, hi) / snap) * snap, 2))
+    pts = sorted(found.items())
+    if pts and pts[0][0] > 0:
+        pts.insert(0, (0.0, pts[0][1]))
+    return tuple(pts[:PATTERN_MAX_POINTS])
+
+
+FIELDS = ("pull_x", "pull_y", "step_ms", "jitter", "curve", "drift", "delay_ms", "limit_ms")
 MAX_PROFILES = 5
 
 # ---------------------------------------------------------------- hotkeys
@@ -304,18 +399,42 @@ def key_name(vk):
     return f"Key {vk:#04x}"
 
 
+def _locked(method):
+    """Run a Settings method holding its lock (see Settings)."""
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
+def _flag(v, default):
+    """A true/false value from settings.json ("false" and "no" mean off)."""
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v != 0
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return default
+
+
 class Settings:
     """Shared between the UI thread and the macro thread.
 
-    Plain attribute reads/writes are atomic under the GIL, which is all
-    this needs; `version` goes up on every change so the UI knows when a
-    hotkey changed something and it should redraw.
+    The macro thread reads plain attributes (atomic under the GIL, and
+    every value it can see is already in range). Changes come from both
+    threads (sliders on one, hotkeys and auto switch on the other), so
+    every method that changes things holds `lock`: one thread can't write
+    a profile's values into another profile half way through a switch.
+    `version` goes up on every change so the UI knows when to redraw.
 
     Settings live in named profiles (one per game, say). Every change goes
     into the active profile and is saved to settings.json shortly after.
     """
 
     def __init__(self):
+        self.lock = threading.RLock()
         self.version = 0
         self.enabled = True
         self.on_top = False
@@ -334,6 +453,7 @@ class Settings:
         # macro thread puts the next key pressed in `captured`.
         self.capturing = None
         self.captured = None
+        self._spray = (None, None)  # (what it was made from, Spray)
         self._defaults()
         self.profiles[self.active] = self._snapshot()
         self.dirty = False
@@ -352,51 +472,61 @@ class Settings:
 
     # --- values
     def _defaults(self):
-        self.pull_x = 0.0  # 0 = no sideways movement at all
-        self.pull_y = m.DEFAULT_PULL_Y
-        self.step_ms = m.DEFAULT_STEP_MS
-        self.jitter = False
-        self.fade_ms = 0.0     # 0 = no curve
-        self.late_pct = 100.0
-        self.delay_ms = 0.0    # 0 = pull right away
-        self.limit_ms = 0.0    # 0 = no limit
+        self._assign(self._clean({}))
 
     def _snapshot(self):
+        # Patterns are tuples, so a snapshot never changes after the fact.
         return {k: getattr(self, k) for k in FIELDS}
 
-    def _apply(self, data):
-        self.pull_x = float(data.get("pull_x", self.pull_x))
-        self.pull_y = float(data.get("pull_y", self.pull_y))
-        self.step_ms = float(data.get("step_ms", self.step_ms))
-        self.jitter = bool(data.get("jitter", self.jitter))
-        self.fade_ms = float(data.get("fade_ms", self.fade_ms))
-        self.late_pct = float(data.get("late_pct", self.late_pct))
-        self.delay_ms = float(data.get("delay_ms", self.delay_ms))
-        self.limit_ms = float(data.get("limit_ms", self.limit_ms))
-        self._clamp_all()
+    def _assign(self, vals):
+        for k in FIELDS:
+            setattr(self, k, vals[k])
 
-    def _clamp_all(self):
-        self.pull_y = round(_clamp(self.pull_y, Y_MIN, Y_MAX), 2)
-        self.pull_x = round(_clamp(self.pull_x, X_MIN, X_MAX), 2)
-        self.step_ms = round(_clamp(self.step_ms, m.MIN_STEP_MS, m.MAX_STEP_MS), 0)
-        self.fade_ms = round(_clamp(self.fade_ms, FADE_MIN, FADE_MAX), 0)
-        self.late_pct = round(_clamp(self.late_pct, LATE_MIN, LATE_MAX), 0)
-        self.delay_ms = round(_clamp(self.delay_ms, DELAY_MIN, DELAY_MAX), 0)
-        self.limit_ms = round(_clamp(self.limit_ms, LIMIT_MIN, LIMIT_MAX), 0)
+    def _apply(self, data):
+        vals = self._snapshot()
+        vals.update(data)
+        self._assign(self._in_range(vals))
+
+    @staticmethod
+    def _in_range(vals):
+        """Every profile value clamped and rounded (they must be numbers)."""
+        return {
+            "pull_x": round(_clamp(float(vals["pull_x"]), X_MIN, X_MAX), 2),
+            "pull_y": round(_clamp(float(vals["pull_y"]), Y_MIN, Y_MAX), 2),
+            "step_ms": round(_clamp(float(vals["step_ms"]), m.MIN_STEP_MS, m.MAX_STEP_MS), 0),
+            "jitter": bool(vals["jitter"]),
+            "curve": clean_pattern(vals["curve"], STRENGTH_MIN, STRENGTH_MAX, 1.0),
+            "drift": clean_pattern(vals["drift"], DRIFT_MIN, DRIFT_MAX, 0.01),
+            "delay_ms": round(_clamp(float(vals["delay_ms"]), DELAY_MIN, DELAY_MAX), 0),
+            "limit_ms": round(_clamp(float(vals["limit_ms"]), LIMIT_MIN, LIMIT_MAX), 0),
+        }
+
+    def spray(self):
+        """The Spray for the current values (made again only when they
+        change). The macro thread calls this on every pass."""
+        key = (self.pull_x, self.pull_y, self.step_ms, self.mult(), self.delay_ms,
+               self.limit_ms, self.curve, self.drift)
+        made = self._spray
+        if made[0] != key:
+            made = (key, Spray(*key))
+            self._spray = made
+        return made[1]
 
     def bump(self):
         self.version += 1
         self.dirty = True
 
+    @_locked
     def reset(self):
         self._defaults()
         self.profiles[self.active] = self._snapshot()
         self.bump()
 
+    @_locked
     def set(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
-        self._clamp_all()
+        vals = self._snapshot()
+        vals.update(kw)
+        self._assign(self._in_range(vals))
         self.profiles[self.active] = self._snapshot()
         self.bump()
 
@@ -404,18 +534,21 @@ class Settings:
     def names(self):
         return list(self.profiles.keys())
 
+    @_locked
     def use(self, name):
         if name in self.profiles:
             self.active = name
             self._apply(self.profiles[name])
             self.bump()
 
+    @_locked
     def next_profile(self, step=1):
         names = self.names()
         if len(names) > 1:
             self.use(names[(names.index(self.active) + step) % len(names)])
 
     # --- undo
+    @_locked
     def checkpoint(self):
         cur = self._state()
         if cur != self.committed:
@@ -423,6 +556,7 @@ class Settings:
             del self.history[:-40]
             self.committed = cur
 
+    @_locked
     def undo(self):
         self.checkpoint()
         while self.history:
@@ -436,6 +570,7 @@ class Settings:
                 return True
         return False
 
+    @_locked
     def add(self, name):
         name = name.strip()[:16]
         if not name or name in self.profiles or len(self.profiles) >= MAX_PROFILES:
@@ -445,6 +580,7 @@ class Settings:
         self.bump()
         return True
 
+    @_locked
     def rename(self, old, new):
         new = new.strip()[:16]
         if not new or new in self.profiles or old not in self.profiles:
@@ -457,6 +593,7 @@ class Settings:
         self.bump()
         return True
 
+    @_locked
     def delete(self, name):
         if name not in self.profiles or len(self.profiles) <= 1:
             return False
@@ -468,6 +605,7 @@ class Settings:
         return True
 
     # --- hotkeys
+    @_locked
     def set_key(self, action, vk):
         """Give `action` the key `vk`. If another action had that key, the
         two swap, so no key ever does two things."""
@@ -487,14 +625,17 @@ class Settings:
         """Sensitivity x the scope in use: what every pull is scaled by."""
         return self.sens * self.scope_mult[self.scope]
 
+    @_locked
     def set_sens(self, v):
         self.sens = round(_clamp(float(v), MULT_MIN, MULT_MAX), 2)
         self.bump()
 
+    @_locked
     def set_scope_mult(self, i, v):
         self.scope_mult[i] = round(_clamp(float(v), MULT_MIN, MULT_MAX), 2)
         self.bump()
 
+    @_locked
     def next_scope(self, step=1):
         self.scope = (self.scope + step) % len(SCOPES)
         self.bump()
@@ -505,6 +646,7 @@ class Settings:
             return 1.0
         return round(_clamp(float(v), MULT_MIN, MULT_MAX), 2)
 
+    @_locked
     def reset_keys(self):
         self.keys = dict(DEFAULT_KEYS)
         self.bump()
@@ -543,6 +685,7 @@ class Settings:
             exe += ".exe"
         return exe[:64]
 
+    @_locked
     def link(self, name, exe):
         """Link profile `name` to a game. A game links to one profile only."""
         exe = self._exe_name(exe)
@@ -553,6 +696,7 @@ class Settings:
         self.bump()
         return True
 
+    @_locked
     def unlink(self, name):
         if self.links.pop(name, None) is None:
             return False
@@ -576,25 +720,26 @@ class Settings:
         """
         data = dict(data)
         vals = {"pull_x": 0.0, "pull_y": m.DEFAULT_PULL_Y, "step_ms": m.DEFAULT_STEP_MS,
-                "fade_ms": 0.0, "late_pct": 100.0, "delay_ms": 0.0, "limit_ms": 0.0}
+                "delay_ms": 0.0, "limit_ms": 0.0, "fade_ms": 0.0, "late_pct": 100.0}
         for k in vals:
             if k in data:
+                if isinstance(data[k], bool):
+                    raise TypeError(f"{k} is not a number")
                 vals[k] = float(data[k])
                 if not math.isfinite(vals[k]):
                     raise ValueError(f"{k} is not a number")
         if "sway" in data:  # made with the old swing version: start centred
             vals["pull_x"] = 0.0
-        return {
-            "pull_x": round(_clamp(vals["pull_x"], X_MIN, X_MAX), 2),
-            "pull_y": round(_clamp(vals["pull_y"], Y_MIN, Y_MAX), 2),
-            "step_ms": round(_clamp(vals["step_ms"], m.MIN_STEP_MS, m.MAX_STEP_MS), 0),
-            "jitter": bool(data.get("jitter", False)),
-            "fade_ms": round(_clamp(vals["fade_ms"], FADE_MIN, FADE_MAX), 0),
-            "late_pct": round(_clamp(vals["late_pct"], LATE_MIN, LATE_MAX), 0),
-            "delay_ms": round(_clamp(vals["delay_ms"], DELAY_MIN, DELAY_MAX), 0),
-            "limit_ms": round(_clamp(vals["limit_ms"], LIMIT_MIN, LIMIT_MAX), 0),
-        }
+        vals["jitter"] = _flag(data.get("jitter", False), False)
+        vals["drift"] = data.get("drift", ())
+        if "curve" in data:
+            vals["curve"] = data["curve"]
+        else:  # older versions: one change part way through, over 100 ms
+            vals["curve"] = curve_from_fade(round(_clamp(vals["fade_ms"], 0.0, 2000.0)),
+                                            round(_clamp(vals["late_pct"], 0.0, 200.0)))
+        return Settings._in_range(vals)
 
+    @_locked
     def load(self):
         """Read settings.json. If it can't be read (say, a typo from editing
         it by hand), a copy is kept as settings.json.bad before the next
@@ -608,35 +753,40 @@ class Settings:
         except ValueError:
             self._keep_bad_file()
             return
+        if not isinstance(data, dict):
+            self._keep_bad_file()
+            return
         try:
             if "profiles" in data:
-                profiles = {str(k)[:16]: self._clean(v) for k, v in data["profiles"].items()}
-                on_top = bool(data.get("on_top", False))
-                hud = bool(data.get("hud", True))
+                profiles = {}
+                for k, v in data["profiles"].items():
+                    profiles.setdefault(str(k).strip()[:16] or "Default", self._clean(v))
+                on_top = _flag(data.get("on_top", False), False)
+                hud = _flag(data.get("hud", True), True)
             else:  # settings.json from the first version: one flat set of values
                 profiles = {"Default": self._clean(data)}
                 on_top, hud = self.on_top, self.hud
-            active = data.get("active")
         except (TypeError, ValueError, AttributeError):
             self._keep_bad_file()
             return
+        active = data.get("active")
+        active = str(active).strip()[:16] if isinstance(active, str) else None
         if profiles:
             self.profiles = dict(list(profiles.items())[:MAX_PROFILES])
         self.on_top, self.hud = on_top, hud
-        if isinstance(data, dict):
-            self.tray = bool(data.get("tray", True))
-        self.keys = self._clean_keys(data.get("keys") if isinstance(data, dict) else None)
-        if isinstance(data, dict):
-            self.sens = self._clean_mult(data.get("sens", 1.0))
-            scopes = data.get("scopes")
-            scopes = scopes if isinstance(scopes, dict) else {}
-            self.scope_mult = [self._clean_mult(scopes.get(n, 1.0)) for n in SCOPES]
-            scope = data.get("scope")
-            self.scope = SCOPES.index(scope) if scope in SCOPES else 0
+        self.tray = _flag(data.get("tray", True), True)
+        self.keys = self._clean_keys(data.get("keys"))
+        self.sens = self._clean_mult(data.get("sens", 1.0))
+        scopes = data.get("scopes")
+        scopes = scopes if isinstance(scopes, dict) else {}
+        self.scope_mult = [self._clean_mult(scopes.get(n, 1.0)) for n in SCOPES]
+        scope = data.get("scope")
+        self.scope = SCOPES.index(scope) if isinstance(scope, str) and scope in SCOPES else 0
         self.links = {}
-        links = data.get("links") if isinstance(data, dict) else None
+        links = data.get("links")
         if isinstance(links, dict):
             for name, exe in links.items():
+                name = str(name).strip()[:16]
                 if name in self.profiles and isinstance(exe, str):
                     self.link(name, exe)
         self.use(active if active in self.profiles else self.names()[0])
@@ -654,16 +804,18 @@ class Settings:
                            f"Your old file was kept as {os.path.basename(bad)}.")
 
     def save(self):
-        self.dirty = False
+        with self.lock:  # take a consistent copy, write it without the lock
+            self.dirty = False
+            text = json.dumps({"active": self.active, "on_top": self.on_top, "hud": self.hud,
+                               "tray": self.tray, "sens": self.sens,
+                               "scope": SCOPES[self.scope],
+                               "scopes": dict(zip(SCOPES, self.scope_mult)),
+                               "profiles": self.profiles, "links": self.links,
+                               "keys": self.keys}, indent=2)
         tmp = SETTINGS_PATH + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"active": self.active, "on_top": self.on_top, "hud": self.hud,
-                           "tray": self.tray, "sens": self.sens,
-                           "scope": SCOPES[self.scope],
-                           "scopes": dict(zip(SCOPES, self.scope_mult)),
-                           "profiles": self.profiles, "links": self.links,
-                           "keys": self.keys}, f, indent=2)
+                f.write(text)
             os.replace(tmp, SETTINGS_PATH)
         except OSError:
             pass
@@ -682,6 +834,7 @@ class MacroWorker(threading.Thread):
         arm = settings.keys["arm"]
         self.caps = m.is_toggled(arm) if arm in LOCK_KEYS else False
         self.pulling = False
+        self.spray_ms = -1.0   # how far into a spray the pull is (-1: not pulling)
         self.error = ""
         self.last_exe = None   # program in front at the last auto-switch check
         self.next_exe_check = 0.0
@@ -760,9 +913,10 @@ class MacroWorker(threading.Thread):
     def _loop(self):
         """Main loop.
 
-        While pulling, it moves by (pull per step) x (time passed / step
-        interval), rounded to whole pixels, and sleeps until the next pixel
-        is due. That keeps the average speed exact whatever the step
+        While pulling, it moves by how far the pull went since the last
+        pass (Spray.moved: the sliders, multipliers, start delay, stop and
+        recoil pattern), rounded to whole pixels, and sleeps until the next
+        pixel is due. That keeps the average speed exact whatever the step
         interval is, sends each pixel on time, never loses the part of a
         move that is over the 3 px safety cap (it is carried to the next
         move), and never moves after a button is released (the buttons are
@@ -773,7 +927,7 @@ class MacroWorker(threading.Thread):
         held = None  # key states while choosing a new key
         acc_x = acc_y = 0.0
         last = None
-        pull_ms = 0.0  # how long this pull has lasted, for the curve
+        pull_ms = 0.0  # how long this pull has lasted, for the pattern
         jitter_ms = 0.0
         next_jitter = 0.0
         blocked = False
@@ -795,6 +949,7 @@ class MacroWorker(threading.Thread):
                 acc_x = acc_y = 0.0
                 last = None
                 pull_ms = 0.0
+                self.spray_ms = -1.0
                 jitter_ms = 0.0
                 time.sleep(ARMED_POLL_S if self.caps else STANDBY_POLL_S)
                 continue
@@ -805,17 +960,20 @@ class MacroWorker(threading.Thread):
             dt_ms = min((t - last) * 1000.0, 50.0)  # ignore stalls (sleep, lag)
             last = t
 
-            step = self.s.step_ms
-            pull_ms += dt_ms
             s = self.s
-            spray = (s.delay_ms, s.fade_ms, s.late_pct, s.limit_ms)
-            mult = s.mult()
-            k = mult * spray_average(pull_ms - dt_ms, pull_ms, *spray)
-            sx, sy, acc_x, acc_y = pull_tick(acc_x, acc_y, s.pull_x * k, s.pull_y * k,
-                                             step, dt_ms)
-            k_now = mult * spray_scale(pull_ms, *spray)  # strength from here on
+            step = s.step_ms
+            spray = s.spray()
+            pull_ms += dt_ms
+            self.spray_ms = pull_ms
+            # Exactly how far the pull went since the last pass, even if
+            # the start delay ended, the pattern turned or it stopped in
+            # between; rounded to whole pixels, the rest carried over.
+            mx, my = spray.moved(pull_ms - dt_ms, pull_ms)
+            sx, sy, acc_x, acc_y = pull_tick(acc_x, acc_y, mx, my, 1.0, 1.0)
 
-            if self.s.jitter and k_now > 0:  # not during the start delay or after a stop
+            # Wiggle only while the macro is pulling (not during the start
+            # delay, after a stop, or while the curve is at 0%).
+            if s.jitter and spray.is_open(pull_ms) and spray.strength(pull_ms) > 0:
                 jitter_ms += dt_ms
                 if jitter_ms >= next_jitter:
                     jitter_ms = 0.0
@@ -836,8 +994,7 @@ class MacroWorker(threading.Thread):
                     continue
             elif self.error.startswith("Macro error"):
                 self.error = ""
-            wait = spray_pixel_wait(acc_x, acc_y, s.pull_x, s.pull_y, step, mult, pull_ms,
-                                    spray)
+            wait = spray.pixel_wait(acc_x, acc_y, pull_ms)
             time.sleep(pull_sleep(wait / 1000.0))
 
     def _poll_keys(self, down, held):
@@ -1075,6 +1232,285 @@ class Hud:
         self.win.attributes("-alpha", 0.0)
 
 
+# Presets in the pattern graph's right-click menu: (label, points).
+CURVE_PRESETS = (
+    ("Flat: 100% the whole spray", ()),
+    ("Hard first kick, then settle to 65%", ((0.0, 100.0), (250.0, 100.0), (450.0, 65.0))),
+    ("Weak start, building to 120%", ((0.0, 70.0), (300.0, 100.0), (800.0, 120.0))),
+    ("Fade out to nothing by 1 s", ((0.0, 100.0), (400.0, 100.0), (1000.0, 0.0))),
+)
+DRIFT_PRESETS = (
+    ("No sideways pattern", ()),
+    ("Right, then left", ((0.0, 0.0), (300.0, 1.5), (700.0, -1.0))),
+    ("Left, then right", ((0.0, 0.0), (300.0, -1.5), (700.0, 1.0))),
+    ("More and more to the right", ((0.0, 0.0), (1000.0, 2.0))),
+)
+
+
+class PatternGraph:
+    """The recoil pattern, drawn and edited on the window's canvas.
+
+    Time goes across (as long as the path preview), the value goes up: on
+    the Strength tab the pull's strength in % of the sliders, on the
+    Sideways tab the sideways pull added to the Horizontal slider. Shaded:
+    before the start delay and after the stop (no pull there).
+
+    Drag a point to move it (the first one stays at 0 ms). Double-click
+    empty space to add a point, or a point to type its values. Right-click
+    a point to remove it, or empty space for presets. Every change goes
+    through Settings.set, so undo, auto-save and the macro pick it up.
+    """
+
+    TABS = (("curve", "Strength"), ("drift", "Sideways"))
+    HIT = 9  # px from a point that still grabs it
+
+    def __init__(self, app, box, tabs_right):
+        self.app, self.c, self.s = app, app.c, app.s
+        self.box = box
+        x1, y1, x2, y2 = box
+        self.plot = (x1 + 10, y1 + 20, x2 - 10, y2 - 16)
+        self.tab = "curve"
+        self.drag = None     # index of the point being dragged
+        self.hover = None    # index of the point under the mouse
+        self.frozen = None   # the scale, kept still while dragging
+        self.spec = self._spec()
+        c = self.c
+        round_rect(c, x1, y1, x2, y2, 10, fill="#f6f7fb", outline=CARD_EDGE, tags=("pg",))
+        self.tab_items = {}
+        x, y = tabs_right
+        for key, label in reversed(self.TABS):
+            t = c.create_text(0, 0, text=label + " •", font=(FONT, 9, "bold"))
+            w = c.bbox(t)[2] - c.bbox(t)[0] + 16
+            c.delete(t)
+            tag = f"pgtab_{key}"
+            bg = round_rect(c, x - w, y, x, y + 26, 13, fill=TRACK, outline="", tags=tag)
+            txt = c.create_text(x - w / 2, y + 13, text=label, fill=MUTED,
+                                font=(FONT, 9, "bold"), tags=tag)
+            self.tab_items[key] = (bg, txt, label)
+            app._clickable(tag, lambda k=key: self.set_tab(k))
+            x -= w + 6
+        self.playhead = c.create_line(0, 0, 0, 0, fill=GREEN, width=2, state="hidden")
+        for seq, fn in (("<Button-1>", self._press), ("<Double-Button-1>", self._double),
+                        ("<Button-3>", self._right), ("<Motion>", self._hover),
+                        ("<Leave>", self._leave)):
+            c.tag_bind("pg", seq, fn)
+        # Dragging redraws the point under the mouse, and Tk stops sending
+        # a deleted item's events, so moves and the release are taken from
+        # the whole canvas (they do nothing unless a point is being dragged).
+        c.bind("<B1-Motion>", self._move, add="+")
+        c.bind("<ButtonRelease-1>", self._release, add="+")
+
+    # --- scale
+    def _spec(self):
+        """(span_ms, lo, hi, snap, default) of the tab shown."""
+        if self.frozen:
+            return self.frozen
+        s = self.s
+        span = preview_seconds(s.limit_ms, s.curve, s.drift, s.delay_ms) * 1000.0
+        if self.tab == "curve":
+            return span, STRENGTH_MIN, STRENGTH_MAX, STRENGTH_STEP, 100.0
+        # Sideways: zoomed to fit (+-2, 5 or 10). Drag a point to the edge
+        # and let go to zoom out.
+        top = max([0.0] + [abs(v) for _, v in s.drift])
+        r = next((r for r in (2.0, 5.0) if top < r), DRIFT_MAX)
+        return span, -r, r, DRIFT_STEP, 0.0
+
+    def points(self):
+        """The shown pattern's points (an empty one shows as one point)."""
+        return getattr(self.s, self.tab) or ((0.0, self._spec()[4]),)
+
+    def xy(self, t, v, spec=None):
+        span, lo, hi = (spec or self.spec)[:3]
+        px1, py1, px2, py2 = self.plot
+        x = px1 + _clamp(t, 0.0, span) / span * (px2 - px1)
+        y = py2 - (_clamp(v, lo, hi) - lo) / (hi - lo) * (py2 - py1)
+        return x, y
+
+    def tv(self, x, y, spec=None):
+        """Canvas position to a (ms, value) point, snapped."""
+        span, lo, hi, snap = (spec or self.spec)[:4]
+        px1, py1, px2, py2 = self.plot
+        t = _clamp((x - px1) / (px2 - px1), 0.0, 1.0) * span
+        v = lo + _clamp((py2 - y) / (py2 - py1), 0.0, 1.0) * (hi - lo)
+        t = min(PATTERN_T_MAX, round(t / PATTERN_T_STEP) * PATTERN_T_STEP)
+        return t, round(round(v / snap) * snap, 2)
+
+    def describe(self, point):
+        t, v = point
+        value = f"{v:g}%" if self.tab == "curve" else _lr(v)
+        return f"{t:.0f} ms  ·  {value}"
+
+    # --- drawing
+    def draw(self):
+        c, s = self.c, self.s
+        c.delete("pgd")
+        spec = self.spec = self._spec()
+        span, lo, hi = spec[:3]
+        x1, y1, x2, y2 = self.box
+        px1, py1, px2, py2 = self.plot
+        tags = ("pg", "pgd")
+        # No pull before the start delay or after the stop.
+        for a, b in ((0.0, s.delay_ms), (s.limit_ms, span if s.limit_ms else 0.0)):
+            if b > a:
+                c.create_rectangle(self.xy(a, lo)[0], py1, self.xy(b, lo)[0], py2,
+                                   fill="#e7e9f3", outline="", tags=tags)
+        ref = 100.0 if self.tab == "curve" else 0.0
+        ry = self.xy(0.0, ref)[1]
+        c.create_line(px1, ry, px2, ry, fill="#c6cadf", dash=(3, 3), tags=tags)
+        small = (FONT, 7)
+        if self.tab == "curve":
+            c.create_text(px2, ry - 2, text="100%", anchor="se", fill=MUTED, font=small, tags=tags)
+        else:
+            c.create_text(px2, py1, text=f"R {hi:g}", anchor="ne", fill=MUTED, font=small,
+                          tags=tags)
+            c.create_text(px2, py2, text=f"L {hi:g}", anchor="se", fill=MUTED, font=small,
+                          tags=tags)
+        c.create_text(px1, py2 + 2, text="0", anchor="nw", fill=MUTED, font=small, tags=tags)
+        c.create_text(px2, py2 + 2, text=f"{span / 1000.0:g} s", anchor="ne", fill=MUTED,
+                      font=small, tags=tags)
+        # The pattern: level before the first point and after the last.
+        pts = self.points()
+        line = list(self.xy(0.0, pts[0][1]))
+        for t, v in pts:
+            line += self.xy(t, v)
+        line += self.xy(span, pts[-1][1])
+        c.create_line(*line, fill=ACCENT, width=2, tags=tags)
+        for i, (t, v) in enumerate(pts):
+            x, y = self.xy(t, v)
+            big = i in (self.hover, self.drag)
+            r = 5.5 if big else 4.0
+            c.create_oval(x - r, y - r, x + r, y + r, fill=ACCENT if big else CARD,
+                          outline=ACCENT, width=2, tags=tags)
+        # Top line: the point under the mouse, or what the tab is.
+        i = self.drag if self.drag is not None else self.hover
+        if i is not None and i < len(pts):
+            note, color = self.describe(pts[i]), TEXT
+        elif self.tab == "curve":
+            note, color = "Strength, % of the pull", MUTED
+        else:
+            note, color = "Sideways, added to Horizontal", MUTED
+        c.create_text(x1 + 8, y1 + 5, text=note, anchor="nw", fill=color,
+                      font=(FONT, 7, "bold"), tags=tags)
+        if 0 < s.limit_ms <= s.delay_ms:
+            c.create_text((px1 + px2) / 2, (py1 + py2) / 2, fill=RED, font=(FONT, 8),
+                          justify="center", tags=tags,
+                          text="Stop after ends before\nthe start delay: no pull")
+        for key, (bg, txt, label) in self.tab_items.items():
+            on = key == self.tab
+            dot = " •" if getattr(s, key) and not on else ""
+            c.itemconfig(bg, fill=ACCENT if on else TRACK)
+            c.itemconfig(txt, text=label + dot, fill="white" if on else MUTED)
+        c.tag_raise(self.playhead)
+
+    def set_tab(self, tab):
+        self.tab, self.hover, self.drag, self.frozen = tab, None, None, None
+        self.draw()
+
+    def set_playhead(self, t_ms):
+        """Green line at `t_ms` into the spray (hidden if negative)."""
+        c = self.c
+        if t_ms < 0:
+            if c.itemcget(self.playhead, "state") != "hidden":
+                c.itemconfig(self.playhead, state="hidden")
+            return
+        x = self.xy(t_ms, 0.0)[0]
+        c.coords(self.playhead, x, self.plot[1] - 4, x, self.plot[3] + 4)
+        c.itemconfig(self.playhead, state="normal")
+        c.tag_raise(self.playhead)
+
+    # --- mouse
+    def nearest(self, x, y):
+        """Index of the point within HIT px of (x, y), or None."""
+        best, dist = None, self.HIT
+        for i, (t, v) in enumerate(self.points()):
+            px, py = self.xy(t, v)
+            d = math.hypot(px - x, py - y)
+            if d <= dist:
+                best, dist = i, d
+        return best
+
+    def _press(self, e):
+        i = self.nearest(e.x, e.y)
+        if i is not None:
+            self.drag, self.frozen = i, self.spec
+            self.draw()
+
+    def move_point(self, i, t, v):
+        """Put point i at (t ms, v), between its neighbours (the first one
+        stays at 0 ms). Returns True if it changed."""
+        pts = list(self.points())
+        if i == 0:
+            t = 0.0
+        else:
+            later = pts[i + 1][0] - PATTERN_T_STEP if i + 1 < len(pts) else PATTERN_T_MAX
+            t = _clamp(t, pts[i - 1][0] + PATTERN_T_STEP, later)
+        if (t, v) == tuple(pts[i]):
+            return False
+        pts[i] = (t, v)
+        self.s.set(**{self.tab: tuple(pts)})
+        return True
+
+    def _move(self, e):
+        if self.drag is not None and self.move_point(self.drag, *self.tv(e.x, e.y)):
+            self.draw()
+
+    def _release(self, e):
+        if self.drag is not None:
+            self.drag, self.frozen = None, None
+            self.spec = self._spec()
+            self.hover = self.nearest(e.x, e.y)
+            self.draw()
+
+    def add_point(self, t, v):
+        """Add a point (not closer than PATTERN_T_STEP to another one)."""
+        pts = list(self.points())
+        if len(pts) >= PATTERN_MAX_POINTS or any(abs(t - p[0]) < PATTERN_T_STEP for p in pts):
+            return False
+        self.s.set(**{self.tab: tuple(sorted(pts + [(t, v)]))})
+        return True
+
+    def remove_point(self, i):
+        pts = list(getattr(self.s, self.tab))
+        if i <= 0 or i >= len(pts):
+            return False  # the first point stays
+        del pts[i]
+        self.hover = None
+        self.s.set(**{self.tab: tuple(pts)})
+        return True
+
+    def _double(self, e):
+        self.drag, self.frozen = None, None
+        i = self.nearest(e.x, e.y)
+        if i is not None:
+            self.app._edit_point(self.tab, i)
+        else:
+            self.add_point(*self.tv(e.x, e.y))
+
+    def _right(self, e):
+        i = self.nearest(e.x, e.y)
+        if not (i and self.remove_point(i)):
+            self.app._pattern_menu(e, self.tab)
+
+    def _hover(self, e):
+        if self.drag is None:
+            i = self.nearest(e.x, e.y)
+            if i != self.hover:
+                self.hover = i
+                self.draw()
+            self.c.config(cursor="hand2" if i is not None else "crosshair")
+
+    def _leave(self, e):
+        # Redrawing swaps the items under the mouse, which Tk reports as
+        # leaving; only a real move off the graph counts.
+        x1, y1, x2, y2 = self.box
+        if x1 <= e.x <= x2 and y1 <= e.y <= y2:
+            return
+        self.c.config(cursor="")
+        if self.drag is None and self.hover is not None:
+            self.hover = None
+            self.draw()
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1092,7 +1528,7 @@ class App:
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
-        H = 944
+        H = 960
         c = self.c = tk.Canvas(root, width=W, height=H, bg=BG, highlightthickness=0, bd=0)
         c.pack()
         x1, x2 = PAD, W - PAD
@@ -1148,10 +1584,12 @@ class App:
 
         # ---- pull settings card
         sy1 = py2 + 16
-        sy2 = sy1 + 312
+        sy2 = sy1 + 228
         card(c, x1, sy1, x2, sy2)
         c.create_text(x1 + 20, sy1 + 18, text="Pull settings", anchor="nw", fill=TEXT,
                       font=(FONT, 12, "bold"))
+        self.rate = c.create_text(x2 - 20, sy1 + 21, text="", anchor="ne", fill=MUTED,
+                                  font=(FONT, 8))
         rows = [
             ("Vertical pull", ("y_down", "y_up"), Y_MIN, Y_MAX, PULL_STEP, self._on_y, False),
             ("Horizontal", ("x_left", "x_right"), X_MIN, X_MAX, PULL_STEP, self._on_x, True),
@@ -1176,35 +1614,33 @@ class App:
             c.tag_bind(f"val{i}", "<Leave>", lambda e: c.config(cursor=""))
             self.sliders.append(Slider(c, x1 + 28, ry + 28, (x2 - x1) - 56, lo, hi, res, cmd,
                                        center_fill=center))
-            ry += 64
-        # ---- live preview of one second of pulling
-        self.preview_title = c.create_text(x1 + 20, sy2 - 62, text="", anchor="w",
-                                           fill=TEXT, font=(FONT, 9, "bold"))
-        self.rate = c.create_text(x1 + 20, sy2 - 46, text="", anchor="nw", fill=MUTED,
-                                  font=(FONT, 9))
-        self.preview_box = (x2 - 20 - 150, sy2 - 76, x2 - 20, sy2 - 14)
-        round_rect(c, *self.preview_box, 10, fill="#f6f7fb", outline=CARD_EDGE)
+            ry += 60
 
-        # ---- spray card: start delay, curve, limit (two columns)
+        # ---- spray pattern card: the pattern graph, the path it makes, and
+        # the start delay and stop (two columns)
         cy1 = sy2 + 16
-        cy2 = cy1 + 146
+        cy2 = cy1 + 246
         card(c, x1, cy1, x2, cy2)
-        c.create_text(x1 + 20, cy1 + 18, text="Spray", anchor="nw", fill=TEXT,
+        c.create_text(x1 + 20, cy1 + 18, text="Spray pattern", anchor="nw", fill=TEXT,
                       font=(FONT, 12, "bold"))
-        c.create_text(x2 - 20, cy1 + 21, text="how the pull changes while you fire",
-                      anchor="ne", fill=MUTED, font=(FONT, 8))
+        gy1, gy2 = cy1 + 52, cy1 + 164
+        self.preview_box = (x2 - 20 - 112, gy1, x2 - 20, gy2)
+        self.graph = PatternGraph(self, (x1 + 20, gy1, x2 - 20 - 122, gy2), (x2 - 20, cy1 + 14))
+        round_rect(c, *self.preview_box, 10, fill="#f6f7fb", outline=CARD_EDGE)
+        c.create_text(self.preview_box[0] + 8, gy1 + 5, text="Path", anchor="nw", fill=MUTED,
+                      font=(FONT, 7, "bold"))
+        c.create_text(x1 + 20, gy2 + 14, anchor="w", fill=MUTED, font=(FONT, 8),
+                      text="Drag points \u00b7 double-click adds one \u00b7 right-click for more")
         spray = [
             ("Start delay", DELAY_MIN, DELAY_MAX, DELAY_STEP, self._on_delay),
             ("Stop after", LIMIT_MIN, LIMIT_MAX, LIMIT_STEP, self._on_limit),
-            ("Change after", FADE_MIN, FADE_MAX, FADE_STEP, self._on_fade),
-            ("Then pull at", LATE_MIN, LATE_MAX, LATE_STEP, self._on_late),
         ]
         mid = (x1 + x2) / 2
         cols = ((x1 + 20, mid - 10), (mid + 10, x2 - 20))
         for j, (label, lo, hi, res, cmd) in enumerate(spray):
             i = len(self.values)
             lx, rx = cols[j % 2]
-            ry = cy1 + 54 + 52 * (j // 2)
+            ry = gy2 + 42
             c.create_text(lx, ry, text=label, anchor="w", fill=TEXT, font=(FONT, 10))
             self.values.append(c.create_text(rx, ry, text="", anchor="e", fill=ACCENT,
                                              font=(FONT, 10, "bold"), tags=f"val{i}"))
@@ -1343,6 +1779,83 @@ class App:
             menu.add_command(label="Link to a game\u2026", command=lambda: self._link_dialog(name))
         menu.tk_popup(e.x_root, e.y_root)
 
+    def _pattern_menu(self, e, tab):
+        """Right-click on the pattern graph: presets for the tab shown."""
+        s = self.s
+        menu = tk.Menu(self.root, tearoff=0)
+        for label, pts in (CURVE_PRESETS if tab == "curve" else DRIFT_PRESETS):
+            menu.add_command(label=label, command=lambda p=pts: s.set(**{tab: p}))
+        if tab == "drift":
+            menu.add_separator()
+            menu.add_command(label="Mirror: swap left and right",
+                             command=lambda: s.set(drift=tuple((t, -v) for t, v in s.drift)),
+                             state="normal" if s.drift else "disabled")
+        menu.tk_popup(e.x_root, e.y_root)
+        return menu
+
+    def _edit_point(self, tab, i):
+        """Type a pattern point's time and value exactly."""
+        g = self.graph
+        pts = g.points()
+        if i >= len(pts):
+            return None
+        t0, v0 = pts[i]
+        curve = tab == "curve"
+        d = tk.Toplevel(self.root)
+        d.title("Pattern point")
+        d.configure(bg=CARD, padx=16, pady=12)
+        d.resizable(False, False)
+        d.transient(self.root)
+        if self.s.on_top:
+            d.attributes("-topmost", True)
+        rows = (("Time into the spray (ms)", f"{t0:g}"),
+                ("Strength (% of the pull)" if curve else
+                 "Sideways (px per step, minus = left)", f"{v0:g}"))
+        entries = []
+        for r, (label, value) in enumerate(rows):
+            tk.Label(d, text=label, bg=CARD, fg=TEXT, font=(FONT, 10)).grid(
+                row=r, column=0, sticky="w", pady=3)
+            var = tk.StringVar(value=value)
+            entry = tk.Entry(d, textvariable=var, width=8, font=(FONT, 10), justify="right")
+            entry.grid(row=r, column=1, padx=(12, 0), pady=3)
+            entries.append((var, entry))
+        if i == 0:
+            entries[0][1].config(state="disabled")  # the first point is the start
+        lo, hi = (STRENGTH_MIN, STRENGTH_MAX) if curve else (DRIFT_MIN, DRIFT_MAX)
+        tk.Label(d, text=f"{lo:g} to {hi:g}" + (" (100 = as the sliders are set)" if curve
+                                                 else " (0 = only the Horizontal slider)"),
+                 bg=CARD, fg=MUTED, font=(FONT, 8)).grid(row=2, column=0, columnspan=2,
+                                                          sticky="w")
+
+        def ok(_e=None):
+            try:
+                t = float(entries[0][0].get()) if i else 0.0
+                v = float(entries[1][0].get())
+                if not (math.isfinite(t) and math.isfinite(v)):
+                    raise ValueError
+            except ValueError:
+                entries[1][1].focus_set()
+                return
+            g.move_point(i, round(t / PATTERN_T_STEP) * PATTERN_T_STEP,
+                         round(_clamp(v, lo, hi), 2))
+            d.destroy()
+
+        def remove():
+            g.remove_point(i)
+            d.destroy()
+
+        row = tk.Frame(d, bg=CARD)
+        row.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        tk.Button(row, text="Cancel", command=d.destroy, width=8).pack(side="right")
+        tk.Button(row, text="OK", command=ok, width=8).pack(side="right", padx=6)
+        if i > 0:
+            tk.Button(row, text="Remove", command=remove, width=8).pack(side="left")
+        d.bind("<Return>", ok)
+        d.bind("<Escape>", lambda e: d.destroy())
+        entries[1][1].focus_set()
+        entries[1][1].select_range(0, "end")
+        return d
+
     def _link_dialog(self, name):
         """Pick the game this profile switches to on its own."""
         own = os.path.basename(sys.executable).lower()
@@ -1429,19 +1942,13 @@ class App:
 
     def _slider_values(self):
         s = self.s
-        return (s.pull_y, s.pull_x, s.step_ms, s.delay_ms, s.limit_ms, s.fade_ms, s.late_pct)
+        return (s.pull_y, s.pull_x, s.step_ms, s.delay_ms, s.limit_ms)
 
     def _on_delay(self, v):
         self.s.set(delay_ms=v)
 
     def _on_limit(self, v):
         self.s.set(limit_ms=v)
-
-    def _on_fade(self, v):
-        self.s.set(fade_ms=v)
-
-    def _on_late(self, v):
-        self.s.set(late_pct=v)
 
     def _on_jitter(self, v):
         self.s.set(jitter=v)
@@ -1452,33 +1959,36 @@ class App:
     # --- live preview
     def _draw_preview(self):
         """Draw the path of a pull with the current values (1 s, or longer to
-        show the whole curve), scaled to fit the box. Dots mark every 100 ms,
-        so spacing shows the speed."""
+        show the whole pattern), scaled to fit the box without stretching
+        it. Dots mark every 100 ms, so spacing shows the speed."""
         c, s = self.c, self.s
         c.delete("preview")
         bx1, by1, bx2, by2 = self.preview_box
-        secs = preview_seconds(s.fade_ms, s.limit_ms)
-        c.itemconfig(self.preview_title, text=f"Preview  \u00b7  {secs:g} s pull")
-        pts = pull_path(s.pull_x, s.pull_y, s.step_ms, seconds=secs, fade_ms=s.fade_ms,
-                        late_pct=s.late_pct, delay_ms=s.delay_ms, limit_ms=s.limit_ms,
-                        mult=s.mult())
+        secs = preview_seconds(s.limit_ms, s.curve, s.drift, s.delay_ms)
+        pts = self.preview_pts = pull_path(
+            s.pull_x, s.pull_y, s.step_ms, seconds=secs, mult=s.mult(), delay_ms=s.delay_ms,
+            limit_ms=s.limit_ms, curve=s.curve, drift=s.drift)
+        self.preview_at = None
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         w, h = max(xs) - min(xs), max(ys) - min(ys)
+        c.create_text(bx2 - 7, by2 - 5, text=f"{secs:g} s", anchor="se", fill=MUTED,
+                      font=(FONT, 7), tags="preview")
         if w == 0 and h == 0:
             cx, cy = (bx1 + bx2) / 2, (by1 + by2) / 2
             c.create_oval(cx - 4, cy - 4, cx + 4, cy + 4, fill=MUTED, outline="", tags="preview")
-            c.create_text(cx, by2 - 9, text="no movement", fill=MUTED, font=(FONT, 7),
+            c.create_text(cx, cy + 16, text="no movement", fill=MUTED, font=(FONT, 7),
                           tags="preview")
             return
-        pad = 10
-        scale = min((bx2 - bx1 - 2 * pad) / max(w, 1), (by2 - by1 - 2 * pad) / max(h, 1))
+        pad, top = 12, 18
+        scale = min((bx2 - bx1 - 2 * pad) / max(w, 1), (by2 - by1 - top - pad) / max(h, 1))
         ox = (bx1 + bx2) / 2 - (min(xs) + w / 2) * scale
-        oy = (by1 + by2) / 2 - (min(ys) + h / 2) * scale
+        oy = (by1 + top + by2 - pad) / 2 - (min(ys) + h / 2) * scale
 
         def at(p):
             return ox + p[0] * scale, oy + p[1] * scale
 
+        self.preview_at = at
         line = []
         for p in pts[::10]:
             line.extend(at(p))
@@ -1494,8 +2004,41 @@ class App:
         x, y = at(pts[-1])
         c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=ACCENT, outline="", tags="preview")
         dist = (pts[-1][0] ** 2 + pts[-1][1] ** 2) ** 0.5
-        c.create_text(bx2 - 6, by1 + 4, text=f"{dist:.0f} px", anchor="ne", fill=MUTED,
+        c.create_text(bx2 - 7, by1 + 5, text=f"{dist:.0f} px", anchor="ne", fill=MUTED,
                       font=(FONT, 7), tags="preview")
+        c.tag_raise("pathdot")
+
+    def _draw_rate(self):
+        """Speed at full strength next to "Pull settings", in red if the
+        pattern ever asks for more than the safety cap can keep up with."""
+        s = self.s
+        per_s = 1000.0 / s.step_ms * s.mult()
+        peak = s.spray().peak()
+        if peak > SAFE_SPEED:
+            text, color = f"Peaks at {peak:.0f} px/s: over ~{SAFE_SPEED:.0f} falls short", RED
+        else:
+            side = _lr_rate(s.pull_x * per_s).replace("no sideways movement", "no sideways")
+            if any(v for _, v in s.drift):
+                side = "sideways pattern" if side == "no sideways" else side + " + pattern"
+            text, color = f"About {s.pull_y * per_s:.0f} px/s down \u00b7 {side}", MUTED
+        self.c.itemconfig(self.rate, text=text, fill=color)
+
+    def _show_playhead(self):
+        """While pulling, mark how far into the spray it is, on the graph
+        and on the path."""
+        w, c = self.worker, self.c
+        t = w.spray_ms if w.pulling else -1.0
+        self.graph.set_playhead(t)
+        pts, at = getattr(self, "preview_pts", None), getattr(self, "preview_at", None)
+        if t < 0 or not pts or at is None:
+            c.itemconfig("pathdot", state="hidden")
+            return
+        x, y = at(pts[min(len(pts) - 1, int(t))])
+        if not c.find_withtag("pathdot"):
+            c.create_oval(0, 0, 0, 0, fill=GREEN, outline=CARD, width=2, tags="pathdot")
+        c.coords("pathdot", x - 5, y - 5, x + 5, y + 5)
+        c.itemconfig("pathdot", state="normal")
+        c.tag_raise("pathdot")
 
     # --- hotkeys shown in the window
     def _draw_key_hints(self):
@@ -1698,11 +2241,8 @@ class App:
             c.itemconfig(self.values[2], text=f"{s.step_ms:.0f} ms")
             c.itemconfig(self.values[3], text=f"{s.delay_ms:.0f} ms" if s.delay_ms else "none")
             c.itemconfig(self.values[4], text=f"{s.limit_ms:.0f} ms" if s.limit_ms else "off")
-            c.itemconfig(self.values[5], text=f"{s.fade_ms:.0f} ms" if s.fade_ms else "off")
-            c.itemconfig(self.values[6], text=f"{s.late_pct:.0f}%")
-            per_s = 1000.0 / s.step_ms * s.mult()
-            c.itemconfig(self.rate, text=f"About {s.pull_y * per_s:.1f} px/s down\n"
-                                         f"{_lr_rate(s.pull_x * per_s)}")
+            self._draw_rate()
+            self.graph.draw()
             self._draw_preview()
             self.jitter.set(s.jitter)
             self.enable.set(s.enabled)
@@ -1721,6 +2261,8 @@ class App:
                 self._draw_key_hints()
                 self._refresh_settings()
             self.last_change = time.monotonic()
+
+        self._show_playhead()
 
         # Save (and take an undo checkpoint) shortly after the last change,
         # not on every slider pixel.
