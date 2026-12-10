@@ -25,6 +25,7 @@ from tkinter import simpledialog
 
 import macro as m
 import rawmouse
+import screen
 import tray as tray_mod
 
 # ---------------------------------------------------------------- settings
@@ -368,6 +369,15 @@ REC_GAP = 5                   # bins between pattern points at least (50 ms)
 REC_TOL_PCT = 4.0             # how close the Strength points follow what you did
 REC_TOL_SIDE = 0.05           # ... and the Sideways points (px per step)
 REC_TAKES = 3                 # sprays per recording (you can finish after fewer)
+REC_SOURCES = ("mouse", "screen")
+AIM_STILL_S = 0.5             # screen: held still this long (right click held) starts calibrating
+AIM_STILL_COUNTS = 4          # ... moving less than this (counts) in that time
+SCREEN_SETTLE_S = 0.08        # screen: wait this long past the input lag after a spray
+BEEP_START = ((700, 80),)                           # calibrating
+BEEP_READY = ((1000, 70), (0, 60), (1000, 70))      # calibrated: fire now
+BEEP_SAVED = ((1300, 110),)                         # a spray was saved
+BEEP_FAIL = ((300, 300),)                           # try again
+REC_SMOOTH_SCREEN = 3         # bins each side for a recording from the screen: no hand to catch up
 
 
 def _smooth(values, radius=REC_SMOOTH, widths=None):
@@ -521,14 +531,15 @@ def pattern_from_recording(samples, ms, step_ms, mult=1.0):
     return pattern_from_takes([(samples, ms, mult)], step_ms)
 
 
-def pattern_from_takes(takes, step_ms):
+def pattern_from_takes(takes, step_ms, smooth=REC_SMOOTH_RISING):
     """Pull values that redo sprays you countered by hand.
 
     `takes`: one (samples, ms, mult) per spray: (ms after you started
     firing, dx, dy) for every move of the mouse, how long you fired, and
     the multiplier in use (the pull gets it on top, so it is taken out).
     `step_ms`: your Step interval (kept unless the pull is too strong for
-    the slider).
+    the slider). `smooth`: bins each side the pull down is smoothed over
+    (less for a recording from the screen, which has no hand catching up).
 
     With several sprays, what they have in common counts: at every moment
     the middle one of their speeds (two: the average), so an aim move or a
@@ -577,7 +588,7 @@ def pattern_from_takes(takes, step_ms):
     # from where you started pulling, so the pull doesn't start before you.
     vy = [(down[k + 1] - down[k]) / width[k] for k in range(n)]
     start = next((k for k in range(n) if down[k + 1] - down[0] > REC_ONSET_PX), n)
-    vy = [0.0] * start + _smooth(vy[start:], REC_SMOOTH_RISING, width[start:])
+    vy = [0.0] * start + _smooth(vy[start:], smooth, width[start:])
     goal_y = [0.0]  # the path the pull is made to follow
     for k in range(n):
         goal_y.append(goal_y[-1] + vy[k] * width[k])
@@ -830,6 +841,9 @@ class Settings:
         self.crouch_mult = 1.0
         self.hip = False
         self.hip_mult = 1.0
+        # Record from "mouse" (you pull against the recoil by hand) or
+        # "screen" (the game's own recoil, seen on the screen).
+        self.rec_source = "mouse"
         # Choosing a new key: the window sets `capturing` to an action, the
         # macro thread puts the next key pressed in `captured`.
         self.capturing = None
@@ -1172,6 +1186,12 @@ class Settings:
             self.hip_mult = round(_clamp(float(mult), MULT_MIN, MULT_MAX), 2)
         self.bump()
 
+    @_locked
+    def set_rec_source(self, src):
+        if src in REC_SOURCES and src != self.rec_source:
+            self.rec_source = src
+            self.bump()
+
     # --- multipliers for every profile
     def mult(self, ads=True, crouch=False):
         """What every pull is scaled by: sensitivity x the scope in use
@@ -1370,6 +1390,8 @@ class Settings:
         self.crouch_mult = self._clean_mult(data.get("crouch_mult", 1.0))
         self.hip = _flag(data.get("hip", False), False)
         self.hip_mult = self._clean_mult(data.get("hip_mult", 1.0))
+        src = data.get("rec_source")
+        self.rec_source = src if src in REC_SOURCES else "mouse"
         # Gun keys last: one that is now a hotkey or the crouch key, or
         # picks two guns, is dropped.
         for name, keys in self.gun_keys.items():
@@ -1422,6 +1444,7 @@ class Settings:
                                "crouch_toggle": self.crouch_toggle,
                                "crouch_mult": self.crouch_mult,
                                "hip": self.hip, "hip_mult": self.hip_mult,
+                               "rec_source": self.rec_source,
                                "profiles": profiles, "links": self.links,
                                "keys": self.keys}, indent=2)
         tmp = SETTINGS_PATH + ".tmp"
@@ -1439,6 +1462,7 @@ class MacroWorker(threading.Thread):
     """The macro, running beside the window and reading `Settings`."""
 
     raw_factory = rawmouse.RawMouse  # reads the real mouse while recording
+    screen_factory = screen.Capture  # watches the screen while recording from it
 
     def __init__(self, settings):
         super().__init__(daemon=True)
@@ -1468,6 +1492,21 @@ class MacroWorker(threading.Thread):
         self.rec_for = None    # (profile, gun) the sprays are for
         self.rec_step = 0.0
         self.rec_info = None
+        # Recording from the screen: "aim" (waiting for you to hold still),
+        # "calibrating", then "armed" and "recording" as above, and
+        # "settling" (the screen is a bit behind: waiting for the spray's
+        # last frames).
+        self.rec_screen = False
+        self.cap = None
+        self.cal = None        # screen.Calibration
+        self.cal_t0 = 0.0
+        self.cal_end = 0.0
+        self.cal_todo = []     # calibration moves still to send: (time, dx, dy)
+        self.cal_sent = []     # ... and sent
+        self.still_since = 0.0
+        self.next_still = 0.0
+        self.rec_end = 0.0
+        self.rec_ms = 0.0
 
     def _auto_switch(self, now):
         """Twice a second: if you switched to a game linked to a profile, use
@@ -1559,18 +1598,133 @@ class MacroWorker(threading.Thread):
         self.rec_takes = []
         self.rec_step = self.s.step_ms
         self.skip_press = self.held_before  # wait for a new press
+        self.rec_screen = self.s.rec_source == "screen"
+        if self.rec_screen:
+            cap = self.screen_factory()
+            if not cap.start():
+                self._stop_recording()
+                m.beep(*BEEP_FAIL)
+                self._record_said(f"Can't see the screen: {cap.error}")
+                return
+            self.cap, self.cal = cap, None
+            self.record = "aim"
+            self.still_since = self.next_still = time.perf_counter()
+            aim = "" if self.s.hip else " and hold right click (aim down sights)"
+            self._record_said(f"Record from the screen: aim at a wall{aim}, and hold still. "
+                              f"The macro moves your aim a bit to measure, then beeps twice: "
+                              f"spray without touching the mouse",
+                              f"Aim at a wall{aim}, hold still, wait for two beeps")
+            return
         how = "left click" if self.s.hip else "right + left click"
         self._record_said(f"Record: spray ({how}), pulling against the recoil by hand. "
                           f"{REC_TAKES} sprays make it more accurate",
                           f"Spray 1 of {REC_TAKES}, pulling against the recoil by hand")
 
     def _stop_recording(self):
+        if self.record == "calibrating":
+            self._undo_calibration()
         raw, self.raw = self.raw, None
+        cap, self.cap = self.cap, None
         self.record = None
         self.spray_ms = -1.0
         self.rec_takes = []
         if raw is not None:
             raw.stop()
+        if cap is not None:
+            cap.stop()
+
+    # --- recording from the screen
+    def _undo_calibration(self):
+        """Put the aim back where it was if calibrating stopped half way."""
+        x = -sum(dx for _t, dx, _dy in self.cal_sent)
+        y = -sum(dy for _t, _dx, dy in self.cal_sent)
+        self.cal_sent, self.cal_todo = [], []
+        while x or y:
+            sx, sy = (int(_clamp(x, -m.MAX_MOVE, m.MAX_MOVE)),
+                      int(_clamp(y, -m.MAX_MOVE, m.MAX_MOVE)))
+            m.move_rel(sx, sy)
+            x, y = x - sx, y - sy
+
+    def _calibrate_pass(self, t, pressed):
+        """Waiting for you to hold still (aim), then moving your aim down,
+        up, right and left a bit while the screen is watched (calibrating):
+        how far the picture moves per count, and how late."""
+        s = self.s
+        ready = (s.hip or m.is_pressed(m.VK_RBUTTON)) and not m.is_pressed(m.VK_LBUTTON)
+        if self.record == "aim":
+            if pressed:  # fired before the beeps: not recorded
+                self.skip_press = True
+                self._record_said("Not yet: hold still until the two beeps",
+                                  "Not yet: hold still until the two beeps")
+                return
+            if t < self.next_still:
+                return
+            self.next_still = t + 0.05
+            moved = sum(abs(dx) + abs(dy) for _t, dx, dy in self.raw.since(t - AIM_STILL_S, t))
+            if not ready or moved > AIM_STILL_COUNTS:
+                self.still_since = t
+            elif t - self.still_since >= AIM_STILL_S:
+                moves, length = screen.calibration_moves()
+                self.cal_t0, self.cal_end = t, t + length
+                self.cal_todo = [(t + tm, dx, dy) for tm, dx, dy in moves]
+                self.cal_sent = []
+                self.record = "calibrating"
+                m.beep(*BEEP_START)
+                self._record_said("Calibrating: hold still\u2026", "Calibrating: hold still\u2026")
+            return
+        if pressed or not ready:
+            self._undo_calibration()
+            self.record = "aim"
+            self.still_since = t
+            m.beep(*BEEP_FAIL)
+            self._record_said("Calibration stopped: hold still until the two beeps",
+                              "Calibration stopped: hold still until the two beeps")
+            return
+        while self.cal_todo and self.cal_todo[0][0] <= t:
+            _due, dx, dy = self.cal_todo.pop(0)
+            m.move_rel(dx, dy)
+            self.cal_sent.append((t, dx, dy))
+        if self.cal_todo or t < self.cal_end + SCREEN_SETTLE_S:
+            return
+        frames = self.cap.since(self.cal_t0 - 0.2)
+        user = [(self.cal_t0 + dt, dx, dy) for dt, dx, dy in self.raw.since(self.cal_t0, t)]
+        cal, why = screen.calibrate(frames, self.cal_t0, self.cal_sent, user)
+        self.cal_sent = []
+        if cal is None:
+            self.record = "aim"
+            self.still_since = time.perf_counter()
+            m.beep(*BEEP_FAIL)
+            if why in (screen.WHY_NO_FRAMES, screen.WHY_BLACK):
+                self._record_said(f"Calibration failed: {why}. Set the game to Borderless "
+                                  f"while recording, then hold still to try again",
+                                  "Can't see the game: set it to Borderless")
+            else:
+                self._record_said(f"Calibration failed: {why}. Hold still to try again",
+                                  f"Calibration failed: {why}")
+            return
+        self.cal = cal
+        self.record = "armed"
+        self.skip_press = self.held_before
+        m.beep(*BEEP_READY)
+        how = "left click" if s.hip else "right + left click"
+        per_px = 1.0 / cal.px_per_count[1] if cal.px_per_count[1] else 0.0
+        self._record_said(f"Calibrated ({per_px:.1f} counts per pixel, the screen is "
+                          f"{cal.lag * 1000:.0f} ms behind). Spray now ({how}) without "
+                          f"touching the mouse",
+                          f"Spray now ({how}), don't touch the mouse")
+
+    def _screen_take(self, t, pressed):
+        """The spray's recoil, once the screen has shown all of it."""
+        if t < self.rec_end + self.cal.lag + SCREEN_SETTLE_S:
+            return None
+        if pressed:  # already holding again: not a new spray
+            self.skip_press = True
+        self.record = "armed"
+        t0 = self.rec_t0
+        frames = self.cap.since(t0 + self.cal.lag - 0.2)
+        user = [(t0 + dt, dx, dy) for dt, dx, dy in self.raw.since(t0, self.rec_end)]
+        samples = screen.recoil_samples(frames, self.cal, t0, self.rec_end, user)
+        return samples, self.rec_ms, self.rec_mult
 
     def _finish_recording(self, why=""):
         info = self.rec_info
@@ -1580,10 +1734,12 @@ class MacroWorker(threading.Thread):
         text = (f"Recorded {sprays}{why}, {info['ms'] / 1000:.1f} s: {info['down']} px down, "
                 f"{abs(info['right'])} px {'right' if info['right'] >= 0 else 'left'}, "
                 f"within {info['error_px']:.0f} px")
-        if info["cleaned_px"] >= 3:
+        if info["cleaned_px"] >= 3 and not self.rec_screen:
             text += f". Overshoots taken out: up to {info['cleaned_px']:.0f} px"
         if n > 1:
             text += f". Your sprays differed by up to {info['spread_px']:.0f} px"
+        if self.rec_screen:
+            text += " (from the screen)"
         stop = info["limit_ms"] / 1000  # the gun recorded for, maybe not the one in use now
         text += f". Stops after {stop:.1f} s, where you stopped"
         if info["mult"] not in (None, 1.0):
@@ -1600,6 +1756,14 @@ class MacroWorker(threading.Thread):
         meanwhile."""
         s = self.s
         here = (s.active, s.current_gun())
+        if self.record in ("aim", "calibrating"):
+            self._calibrate_pass(t, pressed)
+            return
+        if self.record == "settling":
+            take = self._screen_take(t, pressed)
+            if take is not None:
+                self._add_take(take, here)
+            return
         if self.record == "armed":
             if self.rec_takes and here != self.rec_for:
                 # Another gun or profile: the sprays so far were for the
@@ -1622,9 +1786,18 @@ class MacroWorker(threading.Thread):
         if pressed:  # the longest a pattern goes; this press doesn't pull either
             self.skip_press = True
         self.spray_ms = -1.0
+        if self.rec_screen:  # the screen shows the end of it a bit later
+            self.record = "settling"
+            self.rec_end, self.rec_ms = t, ms
+            return
         self.record = "armed"
         samples = [(dt * 1000.0, dx, dy) for dt, dx, dy in self.raw.since(self.rec_t0, t)]
-        take = (samples, ms, self.rec_mult)
+        self._add_take((samples, ms, self.rec_mult), here)
+
+    def _add_take(self, take, here):
+        """A spray is done: make the pattern again with it."""
+        s = self.s
+        smooth = REC_SMOOTH_SCREEN if self.rec_screen else REC_SMOOTH_RISING
         if here != self.rec_for:  # switched during the spray: not this gun's
             if self.rec_takes:
                 self._finish_recording(f" for {self.rec_for[1]}")
@@ -1632,18 +1805,31 @@ class MacroWorker(threading.Thread):
                 self._record_said("You switched guns: spray again",
                                   "Switched guns: spray again")
             return
-        if pattern_from_takes([take], self.rec_step) is None:
+        if pattern_from_takes([take], self.rec_step, smooth) is None:
+            if self.rec_screen:
+                m.beep(*BEEP_FAIL)
+                self._record_said("Too short, or the view didn't move (lost the picture?): "
+                                  "spray again at a wall with some detail",
+                                  "Too short or the view didn't move: spray again")
+                return
             self._record_said("Too short, or the mouse didn't move: spray again",
                               "Too short or no movement: spray again")
             return
         self.rec_takes.append(take)
-        vals, self.rec_info = pattern_from_takes(self.rec_takes, self.rec_step)
+        vals, self.rec_info = pattern_from_takes(self.rec_takes, self.rec_step, smooth)
         s.set_recorded(len(self.rec_takes) == 1, self.rec_info["paths"], **vals)
         n = len(self.rec_takes)
+        if self.rec_screen:
+            m.beep(*BEEP_SAVED)
         if n >= REC_TAKES:
             self._finish_recording()
             return
         key = key_name(s.keys["record"])
+        if self.rec_screen:
+            self._record_said(f"Spray {n} of {REC_TAKES} saved. Reload, aim at a wall and spray "
+                              f"again without touching the mouse, or press {key} to finish",
+                              f"Spray {n} of {REC_TAKES} saved: spray again, or click Finish")
+            return
         self._record_said(f"Spray {n} of {REC_TAKES} saved. Spray again to make it more "
                           f"accurate, or press {key} to finish",
                           f"Spray {n} of {REC_TAKES} saved: spray again, or click Finish")
@@ -2020,6 +2206,13 @@ class Hud:
 
 # Presets in the pattern graph's right-click menu: (label, points).
 PATTERN_HINT = "Drag \u00b7 double-click adds \u00b7 right-click for more"
+REC_SOURCE_LABELS = {"mouse": "Record from your hand (you pull against the recoil)",
+                     "screen": "Record from the screen (the game's own recoil)"}
+REC_SOURCE_HINTS = {
+    "mouse": "Record from your hand: spray and pull against the recoil",
+    "screen": "From the screen: aim at a wall, hold still, then spray without touching "
+              "the mouse",
+}
 
 CURVE_PRESETS = (
     ("Flat: 100% the whole spray", ()),
@@ -2422,15 +2615,17 @@ class App:
         c.create_text(self.preview_box[0] + 8, gy1 + 5, text="Path", anchor="nw", fill=MUTED,
                       font=(FONT, 7, "bold"))
         self.pattern_hint = c.create_text(x1 + 20, gy2 + 14, anchor="w", fill=MUTED,
-                                          font=(FONT, 8), text=PATTERN_HINT, width=x2 - x1 - 112)
+                                          font=(FONT, 8), text=PATTERN_HINT, width=x2 - x1 - 124)
         self.hint_until = 0.0
         # Record: spray once countering the recoil by hand; the pattern is
         # made from how you moved the mouse.
-        self.rec_bg = round_rect(c, x2 - 20 - 76, gy2 + 3, x2 - 20, gy2 + 25, 11, fill=CARD,
+        # Right-click: record from your hand or from the screen.
+        self.rec_bg = round_rect(c, x2 - 20 - 88, gy2 + 3, x2 - 20, gy2 + 25, 11, fill=CARD,
                                  outline=RED, tags="rec")
-        self.rec_txt = c.create_text(x2 - 20 - 38, gy2 + 14, text="", fill=RED,
+        self.rec_txt = c.create_text(x2 - 20 - 44, gy2 + 14, text="", fill=RED,
                                      font=(FONT, 8, "bold"), tags="rec")
         self._clickable("rec", self._on_record)
+        c.tag_bind("rec", "<Button-3>", self._record_menu)
         self.rec_shown = "?"  # drawn on the first tick
         self.seen_record = 0
         spray = [
@@ -2622,6 +2817,25 @@ class App:
     def _on_record(self):
         self.worker.record_request = True
 
+    def _record_menu(self, e):
+        """Right-click on Record: where recordings come from."""
+        menu = tk.Menu(self.root, tearoff=0)
+        self.rec_source_var = tk.StringVar(value=self.s.rec_source)
+        state = "normal" if self.worker.record is None else "disabled"
+        for src in REC_SOURCES:
+            menu.add_radiobutton(label=REC_SOURCE_LABELS[src], value=src, state=state,
+                                 variable=self.rec_source_var,
+                                 command=lambda src=src: self._set_rec_source(src))
+        menu.tk_popup(e.x_root, e.y_root)
+
+    def _set_rec_source(self, src):
+        s = self.s
+        if self.worker.record is None:  # not in the middle of a recording
+            s.set_rec_source(src)
+            self.c.itemconfig(self.pattern_hint, text=REC_SOURCE_HINTS[s.rec_source], fill=TEXT)
+            self.hint_until = time.monotonic() + 10.0
+        self._refresh_settings()
+
     def _ask(self, title, prompt, initial=""):
         return simpledialog.askstring(title, prompt, initialvalue=initial, parent=self.root)
 
@@ -2631,10 +2845,13 @@ class App:
         state = w.record
         if state == "armed" and w.rec_takes:
             state = "finish"
-        if state != self.rec_shown:
-            self.rec_shown = state
+        if (state, self.s.rec_source) != self.rec_shown:
+            self.rec_shown = (state, self.s.rec_source)
+            idle = "\u25cf Rec screen" if self.s.rec_source == "screen" else "\u25cf Record"
             text = {"armed": "\u25cf Fire now", "recording": "\u25cf Recording",
-                    "finish": "\u2713 Finish"}.get(state, "\u25cf Record")
+                    "settling": "\u25cf Recording", "aim": "\u25cf Hold still",
+                    "calibrating": "\u25cf Measuring",
+                    "finish": "\u2713 Finish"}.get(state, idle)
             c.itemconfig(self.rec_bg, fill=CARD if state is None else RED)
             c.itemconfig(self.rec_txt, text=text, fill=RED if state is None else "white")
         n, text = w.record_note
@@ -3015,6 +3232,20 @@ class App:
         tk.Button(left, text="Reset hotkeys", command=s.reset_keys).grid(
             row=self.settings_row, column=0, sticky="w", pady=(10, 0))
 
+        row = self.settings_row + 1
+        title(left, row, "Recording", 14)
+        note(left, row + 1, "Where Record gets the pattern from (also on a right-click\n"
+                            "on Record). From the screen: aim at a wall, hold still while\n"
+                            "the macro moves your aim a bit to measure, then spray\n"
+                            "without touching the mouse. Records the main screen.")
+        self.rec_source_box = tk.StringVar(value=s.rec_source)
+        for i, src in enumerate(REC_SOURCES):
+            tk.Radiobutton(left, text=REC_SOURCE_LABELS[src], value=src,
+                           variable=self.rec_source_box, bg=CARD, activebackground=CARD,
+                           font=(FONT, 9),
+                           command=lambda src=src: self._set_rec_source(src)).grid(
+                row=row + 2 + i, column=0, columnspan=2, sticky="w")
+
         self.mult_boxes = []
 
         def mult_row(f, row, text, get, put):
@@ -3185,6 +3416,7 @@ class App:
             self.crouch_button.config(text="Press a key\u2026", fg=ACCENT)
         else:
             self.crouch_button.config(text=key_name(self.s.crouch_key), fg=TEXT)
+        self.rec_source_box.set(self.s.rec_source)
 
     # --- settings -> UI (also picks up hotkey changes)
     def _tick(self):
@@ -3250,8 +3482,14 @@ class App:
 
         how = "left click (hip fire on)" if s.hip else "right + left click"
         crouch = "  \u00b7  crouched" if w.crouched and s.crouch_mult != 1.0 else ""
-        if w.record == "recording":
-            state = ("Recording", "REC", RED, "Pull against the recoil, let go to finish")
+        if w.record in ("recording", "settling"):
+            state = ("Recording", "REC", RED, "Don't touch the mouse, let go to finish"
+                     if w.rec_screen else "Pull against the recoil, let go to finish")
+        elif w.record == "aim":
+            state = ("Record", "REC", RED, "Aim at a wall" + ("" if s.hip else ", hold right click")
+                     + " and hold still")
+        elif w.record == "calibrating":
+            state = ("Record", "REC", RED, "Measuring: hold still")
         elif w.record and w.rec_takes:
             state = ("Record", "REC", RED, f"Spray again ({len(w.rec_takes) + 1} of {REC_TAKES}),"
                                            f" or click Finish")

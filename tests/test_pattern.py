@@ -638,5 +638,27 @@ class PatternGraphTest(unittest.TestCase):
         self.assertTrue(any("no pull" in t for t in texts))
 
 
+    def test_record_from_the_screen(self):
+        app, s = self.app, self.app.s
+        app._record_menu(types.SimpleNamespace(x_root=0, y_root=0))  # a right-click on Record
+        app._set_rec_source("screen")
+        self.assertEqual(s.rec_source, "screen")
+        app._show_record()
+        self.assertEqual(app.c.itemcget(app.rec_txt, "text"), "\u25cf Rec screen")
+        self.assertIn("From the screen", app.c.itemcget(app.pattern_hint, "text"))
+        app._open_settings()
+        self.assertEqual(app.rec_source_box.get(), "screen")
+        app.worker.record = "aim"  # no switching in the middle of a recording
+        app._set_rec_source("mouse")
+        self.assertEqual((s.rec_source, app.rec_source_box.get()), ("screen", "screen"))
+        app._show_record()
+        self.assertEqual(app.c.itemcget(app.rec_txt, "text"), "\u25cf Hold still")
+        app.worker.record = None
+        app._set_rec_source("mouse")
+        app._show_record()
+        self.assertEqual(app.c.itemcget(app.rec_txt, "text"), "\u25cf Record")
+        self.assertEqual(app.rec_source_box.get(), "mouse")
+        app._close_settings()
+
 if __name__ == "__main__":
     unittest.main()

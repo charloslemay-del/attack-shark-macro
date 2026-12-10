@@ -5,6 +5,8 @@ the pull loop itself.
 """
 
 import ctypes
+import threading
+import time
 from ctypes import wintypes
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -115,6 +117,32 @@ def move_rel(dx: int, dy: int) -> None:
     ctypes.set_last_error(0)
     if user32.SendInput(1, _SINGLE_INPUT, _INPUT_SIZE) == 0:
         raise PermissionError(f"SendInput blocked (Windows error {ctypes.get_last_error()})")
+
+
+try:
+    import winsound
+except ImportError:  # not Windows
+    winsound = None
+
+
+def beep(*tones) -> None:
+    """Play (Hz, ms) tones one after another (Hz 0: a pause), on a thread
+    of their own: you hear what the macro is doing while the game is in
+    front."""
+    if winsound is None or not tones:
+        return
+
+    def play():
+        for hz, ms in tones:
+            try:
+                if hz:
+                    winsound.Beep(hz, ms)
+                else:
+                    time.sleep(ms / 1000.0)
+            except RuntimeError:
+                pass
+
+    threading.Thread(target=play, daemon=True).start()
 
 
 def is_toggled(vk: int) -> bool:
