@@ -53,3 +53,7 @@ To stop it, close the window or press Ctrl+C.
 - `AttackSharkMacro.spec`: PyInstaller build file (`pyinstaller AttackSharkMacro.spec` rebuilds `dist\AttackSharkMacro.exe`)
 - `Program.cs`, `app.manifest`: C# version with the same behavior and hotkeys as `macro.py`. Double-click `build_cs.bat` to build `AttackSharkMacro-cs.exe` (about 11 KB, no Python needed, asks for admin) with the C# compiler built into Windows.
 - `old/Program.cs.broken`: the earlier unfinished C# file, kept for reference
+
+## Tests
+
+`py -m unittest discover -s tests` runs the tests (standard library only, no extra packages). They never read your keys or move the mouse, and they also run on Linux/macOS, where the Windows calls are stubbed out.
