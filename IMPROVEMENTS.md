@@ -158,6 +158,34 @@ real mouse or keyboard.
   multiplier). The curve card became a two-column "Spray" card, so the
   window kept its height.
 
+## Spray features made to work at their best (owner asked)
+- **Found** (`bench_pull.py --spray`: 60 ms delay, curve to 60% after
+  150 ms, stop at 350 ms, sensitivity 1.4): with a delay and a stop both
+  set, the loop slept 5 ms at a time through the delay, so the first pixels
+  came ~3.5 ms late and two at once. Strength was applied as if it changed
+  at the end of each pass, so pixels came early or late around every change
+  (up to 5 ms early with a busy CPU) and 1.3% too much was pulled. Jitter
+  wiggled during the delay and after the stop. A multiplier typed in
+  Settings was lost if the window closed without Enter.
+- **Did:** `spray_average()` moves by the exact average strength since the
+  last pass; `spray_pixel_wait()` finds when the next pixel is really due
+  when the strength changes first (halving the range, 10 checks). Jitter
+  only while pulling; typed multipliers kept on close. 6 tests (fail on
+  the old code).
+- **Measured on the owner's PC** (`--app --spray`, 20 s, 2 runs each):
+
+  | | Before | After |
+  |---|---|---|
+  | Path error, average (every core busy) | 0.98 px | 0.28 px |
+  | Path error, worst | 2.02 px | 1.21 px |
+  | Pull sent vs due | 101.3% | 99.9% |
+  | Pixel timing (every core busy), mean | 5.2 ms early | 1.2 ms late |
+  | CPU, % of one core | 1.9-3.2% | 2.2-2.6% |
+
+  Pulling with the spray off is unchanged (same numbers as before). The
+  first version of the fix stepped 0.05 ms at a time and used 3.8-4.9% CPU;
+  halving brought it back to 2.2-2.6% with slightly better timing.
+
 ## Ideas for next cycles (ranked)
 1. Crouch multiplier (offered, not picked yet); hip-fire mode.
 2. Speeds above ~1000 px/s fall short when Windows wakes the thread late
