@@ -78,6 +78,39 @@ def pull_tick(acc_x, acc_y, pull_x, pull_y, step_ms, dt_ms):
     return sx, sy, _clamp(acc_x - sx, -limit, limit), _clamp(acc_y - sy, -limit, limit)
 
 
+# How often the macro thread looks at things (seconds).
+KEY_POLL_S = 0.004       # hotkeys, arm key, auto switch: plenty for any key tap
+ARMED_POLL_S = 0.001     # armed: both buttons, so a pull starts within 1 ms
+STANDBY_POLL_S = 0.015   # not armed
+MAX_PULL_WAIT_S = 0.005  # while pulling, wake at least this often
+MIN_PULL_WAIT_S = 0.001  # ... and at most this often
+WAKE_MARGIN_S = 0.00005  # wake just after a pixel is due, not just before
+
+
+def next_pixel_wait(acc_x, acc_y, pull_x, pull_y, step_ms):
+    """Milliseconds until pull_tick will next move a whole pixel (inf if
+    it never will at these settings)."""
+    best = float("inf")
+    for acc, pull in ((acc_x, pull_x), (acc_y, pull_y)):
+        rate = pull / step_ms  # px per ms
+        if rate > 0:
+            best = min(best, max(0.0, (0.5 - acc) / rate))
+        elif rate < 0:
+            best = min(best, max(0.0, (-0.5 - acc) / rate))
+    return best
+
+
+def pull_sleep(wait_s):
+    """How long to sleep while pulling when the next pixel is due in
+    `wait_s` seconds: until just after it is due, so every pixel goes out
+    on time, one at a time (below 1000 px/s), with no wakeups in between.
+    Never longer than MAX_PULL_WAIT_S (hotkeys keep working) and never so
+    that a sliver shorter than MIN_PULL_WAIT_S is left over."""
+    if wait_s <= MAX_PULL_WAIT_S:
+        return max(MIN_PULL_WAIT_S, wait_s + WAKE_MARGIN_S)
+    return min(MAX_PULL_WAIT_S, wait_s - MIN_PULL_WAIT_S)
+
+
 def pull_path(pull_x, pull_y, step_ms, seconds=1.0, tick_ms=1.0):
     """Where the cursor goes during a pull of `seconds`, one point per tick,
     starting at (0, 0). Jitter is left out (it is random)."""
@@ -532,12 +565,14 @@ class MacroWorker(threading.Thread):
     def _loop(self):
         """Main loop.
 
-        While pulling, it wakes about every millisecond and moves by
-        (pull per step) x (time passed / step interval). That keeps the
-        average speed exact whatever the step interval is, never loses the
-        part of a move that is over the 3 px safety cap (it is carried to
-        the next move), and stops the moment a button is released. Hotkeys
-        are read on every pass, so a quick tap is never missed.
+        While pulling, it moves by (pull per step) x (time passed / step
+        interval), rounded to whole pixels, and sleeps until the next pixel
+        is due. That keeps the average speed exact whatever the step
+        interval is, sends each pixel on time, never loses the part of a
+        move that is over the 3 px safety cap (it is carried to the next
+        move), and never moves after a button is released (the buttons are
+        read right before every move). Armed, it watches the buttons every
+        millisecond; hotkeys are read every 4 ms, so no tap is missed.
         """
         down = {}
         held = None  # key states while choosing a new key
@@ -546,32 +581,12 @@ class MacroWorker(threading.Thread):
         jitter_ms = 0.0
         next_jitter = 0.0
         blocked = False
+        next_keys = 0.0
         while not self.stop_event.is_set():
-            keys = self.s.keys
-            capturing = self.s.capturing is not None and self.s.captured is None
-            if capturing:
-                if held is None:
-                    held = {}
-                    for vk in CAPTURE_KEYS:
-                        held[vk] = m.is_pressed(vk)
-                else:
-                    self._capture(held)
-            else:
-                held = None
-            for action, vk in keys.items():
-                now = m.is_pressed(vk)
-                # A key seen for the first time (just assigned) doesn't fire
-                # until it is pressed again; while choosing a key, none do.
-                if now and not down.get(vk, True) and self.s.capturing is None:
-                    self._hotkey(action)
-                down[vk] = now
-
-            self._auto_switch(time.perf_counter())
-
-            # No on-screen popup for arming: it fired on every Caps Lock
-            # press, even while typing in chat. The window shows the state.
-            if keys["arm"] in LOCK_KEYS:
-                self.caps = m.is_toggled(keys["arm"])
+            t = time.perf_counter()
+            if t >= next_keys:
+                next_keys = t + KEY_POLL_S
+                held = self._poll_keys(down, held)
             active = (
                 self.s.enabled
                 and self.caps
@@ -584,10 +599,9 @@ class MacroWorker(threading.Thread):
                 acc_x = acc_y = 0.0
                 last = None
                 jitter_ms = 0.0
-                time.sleep(0.004 if self.caps else 0.015)
+                time.sleep(ARMED_POLL_S if self.caps else STANDBY_POLL_S)
                 continue
 
-            t = time.perf_counter()
             if last is None:  # just started pulling
                 last = t
                 next_jitter = self.s.step_ms * random.randint(5, 15)
@@ -619,7 +633,38 @@ class MacroWorker(threading.Thread):
                     continue
             elif self.error.startswith("Macro error"):
                 self.error = ""
-            time.sleep(0.001)
+            wait = next_pixel_wait(acc_x, acc_y, self.s.pull_x, self.s.pull_y, step)
+            time.sleep(pull_sleep(wait / 1000.0))
+
+    def _poll_keys(self, down, held):
+        """Hotkeys, choosing a new key, auto switch and the arm key.
+        Returns the key states kept while choosing a key (or None)."""
+        keys = self.s.keys
+        capturing = self.s.capturing is not None and self.s.captured is None
+        if capturing:
+            if held is None:
+                held = {}
+                for vk in CAPTURE_KEYS:
+                    held[vk] = m.is_pressed(vk)
+            else:
+                self._capture(held)
+        else:
+            held = None
+        for action, vk in keys.items():
+            now = m.is_pressed(vk)
+            # A key seen for the first time (just assigned) doesn't fire
+            # until it is pressed again; while choosing a key, none do.
+            if now and not down.get(vk, True) and self.s.capturing is None:
+                self._hotkey(action)
+            down[vk] = now
+
+        self._auto_switch(time.perf_counter())
+
+        # No on-screen popup for arming: it fired on every Caps Lock
+        # press, even while typing in chat. The window shows the state.
+        if keys["arm"] in LOCK_KEYS:
+            self.caps = m.is_toggled(keys["arm"])
+        return held
 
 
 # ---------------------------------------------------------------- the window

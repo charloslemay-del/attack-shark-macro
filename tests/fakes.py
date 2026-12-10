@@ -18,6 +18,7 @@ class FakeTime:
         self.until = self.now + until
         self.overhead = overhead
         self.hooks = []  # (time, fn): run once when the clock reaches time
+        self.sleeps = 0
 
     def perf_counter(self):
         return self.now
@@ -28,6 +29,7 @@ class FakeTime:
         self.hooks.append((self.now + seconds, fn))
 
     def sleep(self, seconds):
+        self.sleeps += 1
         self.now += seconds + self.overhead
         for item in list(self.hooks):
             if self.now >= item[0]:
@@ -44,6 +46,8 @@ class FakeInput:
         self.held = set()
         self.caps = True
         self.moves = []
+        self.times = []   # clock time of each move (when a clock is attached)
+        self.clock = None
         self.blocked = False
         self.front = ""  # exe of the window in front
 
@@ -63,6 +67,8 @@ class FakeInput:
         if self.blocked:
             raise PermissionError("SendInput blocked (Windows error 5)")
         self.moves.append((dx, dy))
+        if self.clock is not None:
+            self.times.append(self.clock.now)
 
     def hold_buttons(self):
         self.held |= {m.VK_LBUTTON, m.VK_RBUTTON}
@@ -82,6 +88,7 @@ def patch(testcase, settings, seconds, overhead=0.0):
     m.foreground_exe, m.is_toggled = inp.foreground_exe, inp.is_toggled
     worker = ui.MacroWorker(settings)
     clock = FakeTime(worker, seconds, overhead)
+    inp.clock = clock
     ui.time = clock
 
     def restore():
