@@ -176,22 +176,35 @@ def next_pixel_wait(acc_x, acc_y, pull_x, pull_y, step_ms):
 def spray_pixel_wait(acc_x, acc_y, pull_x, pull_y, step_ms, mult, t_ms, spray):
     """Like next_pixel_wait, for a pull `t_ms` into a spray whose strength
     may change before the next pixel (the start delay ending, the curve's
-    ramp, a stop): then it steps ahead 0.05 ms at a time to find when the
-    pixel is really due. It looks a little past MAX_PULL_WAIT_S, so that
-    pull_sleep never has to leave a sliver shorter than MIN_PULL_WAIT_S."""
+    ramp, a stop). Then it finds when the pixel is really due by halving
+    the time range (the distance pulled only ever grows, so this is exact
+    to ~0.01 ms in 10 steps). It looks a little past MAX_PULL_WAIT_S, so
+    that pull_sleep never has to leave a sliver shorter than
+    MIN_PULL_WAIT_S."""
     k_now = mult * spray_scale(t_ms, *spray)
     wait = next_pixel_wait(acc_x, acc_y, pull_x * k_now, pull_y * k_now, step_ms)
     if next_spray_change(t_ms, *spray) >= wait:
         return wait
-    # The pixel can come later than `wait` too (the pull getting weaker).
-    horizon = (MAX_PULL_WAIT_S + MIN_PULL_WAIT_S) * 1000.0
-    tau = 0.05
-    while tau < horizon:
+    # Toward the pull: how close each axis is to its next whole pixel.
+    axes = [(acc * (1 if pull > 0 else -1), abs(pull))
+            for acc, pull in ((acc_x, pull_x), (acc_y, pull_y)) if pull]
+
+    def due(tau):
         moved = mult * spray_average(t_ms, t_ms + tau, *spray) * tau / step_ms
-        if abs(acc_x + pull_x * moved) >= 0.5 or abs(acc_y + pull_y * moved) >= 0.5:
-            return tau
-        tau += 0.05
-    return horizon
+        return any(acc + pull * moved >= 0.5 for acc, pull in axes)
+
+    # The pixel can come later than `wait` too (the pull getting weaker).
+    hi = (MAX_PULL_WAIT_S + MIN_PULL_WAIT_S) * 1000.0
+    if not axes or not due(hi):
+        return hi
+    lo = 0.0
+    for _ in range(10):
+        mid = (lo + hi) / 2.0
+        if due(mid):
+            hi = mid
+        else:
+            lo = mid
+    return hi
 
 
 def pull_sleep(wait_s):
