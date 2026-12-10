@@ -18,6 +18,8 @@ The exe asks for Administrator rights (a UAC prompt). Windows blocks a normal pr
 
 ## Hotkeys
 
+These are the defaults. To change any of them (the arm key too), click **⚙ Settings** in the window, click a key and press the new one. Mouse buttons 3, 4 and 5 work. If the arm key is Caps Lock, Num Lock or Scroll Lock, the macro is armed while its light is on; any other key toggles armed/standby with each press.
+
 | Key | What it does |
 |---|---|
 | **Caps Lock** (on) | Arms the macro. Off means standby. |
