@@ -150,13 +150,20 @@ class WindowTest(unittest.TestCase):
         self.app._on_record()
         self.assertTrue(w.record_request)
         w.record = "armed"
-        w.record_note = (1, "Spray once, pulling against the recoil by hand")
+        w.record_note = (1, "Spray 1 of 3, pulling against the recoil by hand")
         self.tick()
         self.assertEqual(self.texts("rec"), ["● Fire now"])
         self.assertEqual(self.app.c.itemcget(self.app.hero_title, "text"), "Record")
-        self.assertIn("Spray once", self.app.c.itemcget(self.app.pattern_hint, "text"))
+        self.assertIn("Spray 1 of 3", self.app.c.itemcget(self.app.pattern_hint, "text"))
+        w.rec_takes = [([], 1000.0, 1.0)]  # one spray saved: the button finishes
+        w.record_note = (2, "Spray 1 of 3 saved: spray again, or click Finish")
+        self.tick()
+        self.assertEqual(self.texts("rec"), ["✓ Finish"])
+        self.assertIn("2 of 3", self.app.c.itemcget(self.app.hero_sub, "text"))
+        self.assertIn("click Finish", self.app.c.itemcget(self.app.pattern_hint, "text"))
+        w.rec_takes = []
         w.record = None
-        w.record_note = (2, "Recorded 1.2 s, path within 2 px of yours")
+        w.record_note = (3, "Recorded 1 spray: within 2 px, stops at 1.2 s")
         self.tick()
         self.assertEqual(self.texts("rec"), ["● Record"])
         self.assertIn("Ctrl+Z", self.app.c.itemcget(self.app.pattern_hint, "text"))

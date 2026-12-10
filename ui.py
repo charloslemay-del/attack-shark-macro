@@ -352,9 +352,11 @@ REC_MIN_MS = 250.0            # shorter is a click, not a spray
 REC_MIN_COUNTS = 5            # the mouse hardly moved: nothing to learn
 REC_SMOOTH_DATA = 6           # bins each side: 130 ms, takes out most hand shake (8-12 Hz)
 REC_SMOOTH = 8                # ... and 170 ms for where the lines miss most
+REC_SMOOTH_RISING = 3         # 70 ms, after taking out overshoots
 REC_GAP = 5                   # bins between pattern points at least (50 ms)
 REC_TOL_PCT = 4.0             # how close the Strength points follow what you did
 REC_TOL_SIDE = 0.05           # ... and the Sideways points (px per step)
+REC_TAKES = 3                 # sprays per recording (you can finish after fewer)
 
 
 def _smooth(values, radius=REC_SMOOTH, widths=None):
@@ -437,45 +439,137 @@ def _fit_points(values, weights, tol, max_points=PATTERN_MAX_POINTS):
     return list(zip(knots, fit))
 
 
+def _rising(values):
+    """The closest series (least squares) that never goes back down: where
+    the values dip, the dip and what came before it meet in the middle
+    (pool adjacent violators)."""
+    blocks = []  # [sum, count]
+    for v in values:
+        blocks.append([v, 1])
+        while len(blocks) > 1 and blocks[-2][0] * blocks[-1][1] > blocks[-1][0] * blocks[-2][1]:
+            total, count = blocks.pop()
+            blocks[-1][0] += total
+            blocks[-1][1] += count
+    out = []
+    for total, count in blocks:
+        out += [total / count] * count
+    return out
+
+
+def _median(values):
+    v = sorted(values)
+    h = len(v) // 2
+    return v[h] if len(v) % 2 else (v[h - 1] + v[h]) / 2.0
+
+
+def _take_speeds(samples, take_ms, mult, ms, width):
+    """One take's speed per bin (px per ms before the multiplier), smoothed,
+    for the bins it covers whole (all of them if it lasted `ms` or more).
+    Bin k is the speed around k*10 ms: from k*10-5 to k*10+5, cut to 0..ms."""
+    n = len(width)
+    covered = n if take_ms >= ms else max(0, int((take_ms + REC_BIN_MS / 2) // REC_BIN_MS))
+    if covered == 0:
+        return [], []
+    bx, by = [0.0] * covered, [0.0] * covered
+    for t, dx, dy in samples:
+        if 0 <= t < ms:
+            k = min(n - 1, int((t + REC_BIN_MS / 2) // REC_BIN_MS))
+            if k < covered:
+                bx[k] += dx
+                by[k] += dy
+    w = width[:covered]
+    vx = _smooth([bx[k] / w[k] / mult for k in range(covered)], REC_SMOOTH_DATA, w)
+    vy = _smooth([by[k] / w[k] / mult for k in range(covered)], REC_SMOOTH_DATA, w)
+    return vx, vy
+
+
+def _check_times(ms):
+    """Every 10 ms from 0, and the end."""
+    return [float(j) for j in range(0, int(math.ceil(ms)), int(REC_BIN_MS))] + [ms]
+
+
+def _take_path(samples, mult, ms):
+    """(x, y) at each of _check_times(ms): where the take's hand had moved,
+    before the multiplier."""
+    moves = sorted(p for p in samples if 0 <= p[0] < ms)
+    out, x, y, i = [], 0.0, 0.0, 0
+    for j in _check_times(ms):
+        while i < len(moves) and (moves[i][0] < j or j == ms):
+            x += moves[i][1] / mult
+            y += moves[i][2] / mult
+            i += 1
+        out.append((x, y))
+    return out
+
+
 def pattern_from_recording(samples, ms, step_ms, mult=1.0):
-    """Pull values that redo a spray you countered by hand.
+    """pattern_from_takes for a single spray."""
+    return pattern_from_takes([(samples, ms, mult)], step_ms)
 
-    `samples`: (ms after you started firing, dx, dy) for every move of the
-    mouse; `ms`: how long you fired; `step_ms`: your Step interval (kept
-    unless the pull is too strong for the slider); `mult`: the multiplier
-    in use while you recorded (the pull gets it on top, so it is taken out).
 
-    Vertical pull becomes your average speed (or half your fastest, so the
-    curve stays within 200%), Strength the way your speed changed, and
-    Sideways your left/right movement (Horizontal 0). Start delay goes to
-    0: the pattern starts when you did. Returns (values for Settings.set,
-    info), or None if it was too short or the mouse hardly moved.
+def pattern_from_takes(takes, step_ms):
+    """Pull values that redo sprays you countered by hand.
+
+    `takes`: one (samples, ms, mult) per spray: (ms after you started
+    firing, dx, dy) for every move of the mouse, how long you fired, and
+    the multiplier in use (the pull gets it on top, so it is taken out).
+    `step_ms`: your Step interval (kept unless the pull is too strong for
+    the slider).
+
+    With several sprays, what they have in common counts: at every moment
+    the middle one of their speeds (two: the average), so an aim move or a
+    flick in one spray is left out. The pattern lasts as long as the middle
+    spray (of two, the shorter), and the pull stops there (Stop after):
+    past what you recorded nothing is known, and holding the last speed is
+    what dragged aim into the floor.
+
+    Vertical pull becomes the average speed (or half the fastest, so the
+    curve stays within 200%), Strength the way the speed changed, and
+    Sideways the left/right movement (Horizontal 0). Start delay goes to 0:
+    the pattern starts when you did. Returns (values for Settings.set,
+    info), or None if no spray was long enough or the mouse hardly moved.
     """
-    ms = min(float(ms), PATTERN_T_MAX)
-    if ms < REC_MIN_MS or not mult > 0:
+    good = []
+    for smp, take_ms, mult in takes:
+        take_ms, mult = min(float(take_ms), PATTERN_T_MAX), float(mult)
+        moves = [p for p in smp if 0 <= p[0] < take_ms]
+        if (take_ms >= REC_MIN_MS and mult > 0
+                and sum(abs(dx) + abs(dy) for _t, dx, dy in moves) >= REC_MIN_COUNTS):
+            good.append((moves, take_ms, mult))
+    if not good:
         return None
-    moves = [(t, dx, dy) for t, dx, dy in samples if 0 <= t < ms]
-    if sum(abs(dx) + abs(dy) for _t, dx, dy in moves) < REC_MIN_COUNTS:
-        return None
-    total_x = sum(dx for _t, dx, _dy in moves)
-    total_y = sum(dy for _t, _dx, dy in moves)
-    # Bin k is the speed around k*10 ms: from k*10-5 to k*10+5 (cut to the
-    # recording), in px per ms of the pull before the multiplier.
+    lengths = sorted(t[1] for t in good)
+    ms = lengths[(len(lengths) - 1) // 2]  # the shorter middle: every take but the shortest covers it
     n = int(ms // REC_BIN_MS) + 1
-    bx, by = [0.0] * n, [0.0] * n
-    for t, dx, dy in moves:
-        k = min(n - 1, int((t + REC_BIN_MS / 2) // REC_BIN_MS))
-        bx[k] += dx
-        by[k] += dy
     width = [min((k + 0.5) * REC_BIN_MS, ms) - max((k - 0.5) * REC_BIN_MS, 0.0)
              for k in range(n)]
     width[-1] = ms - max((n - 1.5) * REC_BIN_MS, 0.0)
-    vx = _smooth([bx[k] / width[k] / mult for k in range(n)], REC_SMOOTH_DATA, width)
-    vy = _smooth([by[k] / width[k] / mult for k in range(n)], REC_SMOOTH_DATA, width)
+    speeds = [_take_speeds(smp, take_ms, mult, ms, width) for smp, take_ms, mult in good]
+    vx = [_median([sp[0][k] for sp in speeds if k < len(sp[0])]) for k in range(n)]
+    vy = [_median([sp[1][k] for sp in speeds if k < len(sp[1])]) for k in range(n)]
+    # Where that takes the hand (at the bins' edges), and the same never
+    # going back up: recoil only ever kicks up, so moving the mouse up again
+    # was fixing an overshoot. Keeping the overshoot without the fix made
+    # the pull overshoot every time.
+    path_x, path_y = [0.0], [0.0]
+    for k in range(n):
+        path_x.append(path_x[-1] + vx[k] * width[k])
+        path_y.append(path_y[-1] + vy[k] * width[k])
+    low = min(range(n + 1), key=lambda j: path_y[j])
+    down = _rising([path_y[low]] * low + path_y[low:])
+    vy = _smooth([(down[k + 1] - down[k]) / width[k] for k in range(n)],
+                 REC_SMOOTH_RISING, width)
+    want_x, want_y = path_x[-1], down[-1] - down[0]
+    # What each spray did, and the middle of them, for the report.
+    paths = [_take_path(smp, mult, ms) for smp, take_ms, mult in good if take_ms >= ms]
+    mine = [(_median([p[j][0] for p in paths]), _median([p[j][1] for p in paths]))
+            for j in range(len(paths[0]))]
+    spread = max(math.hypot(p[j][0] - mine[j][0], p[j][1] - mine[j][1])
+                 for p in paths for j in range(len(mine)))
 
     step = float(round(_clamp(step_ms, m.MIN_STEP_MS, m.MAX_STEP_MS)))
     pull_y, curve = 0.0, ()
-    mean_y, peak_y = total_y / mult / ms, max(vy)
+    mean_y, peak_y = want_y / ms, max(vy)
     if mean_y > 0 and peak_y > 0:
         base = max(mean_y, peak_y * 100.0 / STRENGTH_MAX)  # px per ms at 100%
         strength = [v / base * 100.0 for v in vy]
@@ -486,7 +580,7 @@ def pattern_from_recording(samples, ms, step_ms, mult=1.0):
         # Straight lines between the points cover a bit more or less
         # ground than you did: the pull makes up for it.
         fitted = Spray(0.0, base, 1.0, curve=curve).moved(0.0, ms)[1]
-        pull_y = base * step * (total_y / mult) / fitted if fitted > 0 else base * step
+        pull_y = base * step * want_y / fitted if fitted > 0 else base * step
     if pull_y > Y_MAX:  # stronger than the slider goes: a shorter step interval
         shorter = max(m.MIN_STEP_MS, math.floor(step * Y_MAX / pull_y))
         pull_y *= shorter / step
@@ -495,27 +589,27 @@ def pattern_from_recording(samples, ms, step_ms, mult=1.0):
     pull_y = round(min(pull_y, Y_MAX), 2)
 
     side = [v * step for v in vx]  # px per step
-    drift = tuple((k * REC_BIN_MS, round(_clamp(v, DRIFT_MIN, DRIFT_MAX), 2))
-                  for k, v in _fit_points(side, width, REC_TOL_SIDE))
+    pts = _fit_points(side, width, REC_TOL_SIDE)
+    # Same for sideways: the lines end up exactly as far left/right as you.
+    got = Spray(0.0, 0.0, step, drift=tuple((k * REC_BIN_MS, v) for k, v in pts)).moved(0.0, ms)[0]
+    shift = (want_x - got) * step / ms
+    drift = tuple((k * REC_BIN_MS, round(_clamp(v + shift, DRIFT_MIN, DRIFT_MAX), 2))
+                  for k, v in pts)
     if all(abs(v) < REC_TOL_SIDE for _t, v in drift):
         drift = ()
+    limit = min(LIMIT_MAX, math.ceil(ms / LIMIT_STEP) * LIMIT_STEP)
     vals = {"pull_x": 0.0, "pull_y": pull_y, "step_ms": step, "curve": curve,
-            "drift": drift, "delay_ms": 0.0}
+            "drift": drift, "delay_ms": 0.0, "limit_ms": limit}
 
     # How far the pull's path gets from yours, checked every 10 ms.
-    path = pull_path(0.0, pull_y, step, ms / 1000.0, 1.0, mult, curve=curve, drift=drift)
-    mine = sorted(moves)
-    err = 0.0
-    x = y = 0
-    i = 0
-    for j in range(0, len(path), int(REC_BIN_MS)):
-        while i < len(mine) and mine[i][0] < j:
-            x += mine[i][1]
-            y += mine[i][2]
-            i += 1
-        px, py = path[j]
-        err = max(err, math.hypot(px - x, py - y))
-    info = {"ms": ms, "right": total_x, "down": total_y, "error_px": err,
+    path = pull_path(0.0, pull_y, step, ms / 1000.0, 1.0, 1.0, curve=curve, drift=drift)
+    err = max(math.hypot(path[i][0] - x, path[i][1] - y)
+              for t, (x, y) in zip(_check_times(ms), mine)
+              for i in [min(len(path) - 1, int(round(t)))])
+    mults = sorted({mult for _s, _t, mult in good})
+    info = {"ms": ms, "limit_ms": limit, "right": round(want_x), "down": round(want_y),
+            "error_px": err, "spread_px": spread, "takes": len(good),
+            "mult": mults[0] if len(mults) == 1 else None,
             "points": (len(curve), len(drift)), "too_fast": too_fast}
     return vals, info
 
@@ -744,6 +838,17 @@ class Settings:
         self._assign(self._in_range(vals))
         self._store()
         self.bump()
+
+    @_locked
+    def set_recorded(self, first, **kw):
+        """Values from a recording. Every take of one recording updates the
+        pattern, but Ctrl+Z goes back to before the recording in one step."""
+        self.checkpoint()  # changes made before stay their own step
+        self.set(**kw)
+        if first:
+            self.checkpoint()
+        else:
+            self.committed = self._state()
 
     # --- profiles
     def names(self):
@@ -1267,6 +1372,10 @@ class MacroWorker(threading.Thread):
         self.raw = None
         self.rec_t0 = 0.0
         self.rec_mult = 1.0
+        self.rec_takes = []    # (samples, ms, multiplier) of each spray so far
+        self.rec_for = None    # (profile, gun) the sprays are for
+        self.rec_step = 0.0
+        self.rec_info = None
 
     def _auto_switch(self, now):
         """Twice a second: if you switched to a game linked to a profile, use
@@ -1340,10 +1449,14 @@ class MacroWorker(threading.Thread):
         self.record_note = (self.record_note[0] + 1, short or text)
 
     def _toggle_record(self):
-        """Arm recording, or cancel it."""
+        """Arm recording; while armed, finish (if a spray was recorded) or
+        cancel."""
         if self.record is not None:
-            self._stop_recording()
-            self._record_said("Recording cancelled")
+            if self.rec_takes:
+                self._finish_recording()
+            else:
+                self._stop_recording()
+                self._record_said("Recording cancelled")
             return
         raw = self.raw_factory()
         if not raw.start():
@@ -1351,24 +1464,57 @@ class MacroWorker(threading.Thread):
             return
         self.raw = raw
         self.record = "armed"
+        self.rec_takes = []
+        self.rec_step = self.s.step_ms
         self.skip_press = self.held_before  # wait for a new press
         how = "left click" if self.s.hip else "right + left click"
-        self._record_said(f"Record: spray once ({how}), pulling against the recoil by hand",
-                          "Spray once, pulling against the recoil by hand")
+        self._record_said(f"Record: spray ({how}), pulling against the recoil by hand. "
+                          f"{REC_TAKES} sprays make it more accurate",
+                          f"Spray 1 of {REC_TAKES}, pulling against the recoil by hand")
 
     def _stop_recording(self):
         raw, self.raw = self.raw, None
         self.record = None
         self.spray_ms = -1.0
+        self.rec_takes = []
         if raw is not None:
             raw.stop()
 
+    def _finish_recording(self, why=""):
+        info = self.rec_info
+        n = len(self.rec_takes)
+        self._stop_recording()
+        sprays = f"{n} spray" + ("s" if n > 1 else "")
+        text = (f"Recorded {sprays}{why}, {info['ms'] / 1000:.1f} s: {info['down']} px down, "
+                f"{abs(info['right'])} px {'right' if info['right'] >= 0 else 'left'}, "
+                f"within {info['error_px']:.0f} px")
+        if n > 1:
+            text += f" (your sprays differed by up to {info['spread_px']:.0f} px)"
+        stop = info["limit_ms"] / 1000  # the gun recorded for, maybe not the one in use now
+        text += f". Stops after {stop:.1f} s, where you stopped"
+        if info["mult"] not in (None, 1.0):
+            text += f". Your x{info['mult']:.2f} multiplier was taken out"
+        if info["too_fast"]:
+            text += ". Faster than the pull goes: it falls short"
+        self._record_said(text, f"Recorded {sprays}: within {info['error_px']:.0f} px, "
+                                f"stops at {stop:.1f} s")
+
     def _record_pass(self, t, pressed):
-        """While recording is on: the next press records how you move the
-        mouse until you let go (5 s at most). Nothing is pulled meanwhile."""
+        """While recording is on: each press records how you move the mouse
+        until you let go (5 s at most), up to REC_TAKES sprays. After each
+        one the pattern is made again from all of them. Nothing is pulled
+        meanwhile."""
         s = self.s
+        here = (s.active, s.current_gun())
         if self.record == "armed":
+            if self.rec_takes and here != self.rec_for:
+                # Another gun or profile: the sprays so far were for the
+                # one before (and are saved there).
+                self._finish_recording(f" for {self.rec_for[1]}")
+                return
             if pressed:
+                if not self.rec_takes:
+                    self.rec_for, self.rec_step = here, s.step_ms
                 self.record = "recording"
                 self.rec_t0 = t
                 self.rec_mult = s.mult(self.ads, self.crouched)
@@ -1382,24 +1528,31 @@ class MacroWorker(threading.Thread):
         if pressed:  # the longest a pattern goes; this press doesn't pull either
             self.skip_press = True
         self.spray_ms = -1.0
+        self.record = "armed"
         samples = [(dt * 1000.0, dx, dy) for dt, dx, dy in self.raw.since(self.rec_t0, t)]
-        made = pattern_from_recording(samples, ms, s.step_ms, self.rec_mult)
-        if made is None:
-            self.record = "armed"
+        take = (samples, ms, self.rec_mult)
+        if here != self.rec_for:  # switched during the spray: not this gun's
+            if self.rec_takes:
+                self._finish_recording(f" for {self.rec_for[1]}")
+            else:
+                self._record_said("You switched guns: spray again",
+                                  "Switched guns: spray again")
+            return
+        if pattern_from_takes([take], self.rec_step) is None:
             self._record_said("Too short, or the mouse didn't move: spray again",
                               "Too short or no movement: spray again")
             return
-        vals, info = made
-        self._stop_recording()
-        s.set(**vals)
-        n = info["points"]
-        text = (f"Recorded {info['ms'] / 1000:.1f} s: {info['down']} px down, "
-                f"{abs(info['right'])} px {'right' if info['right'] >= 0 else 'left'}. "
-                f"Pattern {n[0]}+{n[1]} points, within {info['error_px']:.0f} px of yours")
-        if info["too_fast"]:
-            text += " (faster than the pull goes: it falls short)"
-        self._record_said(text, f"Recorded {info['ms'] / 1000:.1f} s, path within "
-                                f"{info['error_px']:.0f} px of yours")
+        self.rec_takes.append(take)
+        vals, self.rec_info = pattern_from_takes(self.rec_takes, self.rec_step)
+        s.set_recorded(len(self.rec_takes) == 1, **vals)
+        n = len(self.rec_takes)
+        if n >= REC_TAKES:
+            self._finish_recording()
+            return
+        key = key_name(s.keys["record"])
+        self._record_said(f"Spray {n} of {REC_TAKES} saved. Spray again to make it more "
+                          f"accurate, or press {key} to finish",
+                          f"Spray {n} of {REC_TAKES} saved: spray again, or click Finish")
 
     def run(self):
         m.raise_thread_priority()
@@ -2381,10 +2534,12 @@ class App:
         """The Record button, and its messages in place of the graph hint."""
         c, w = self.c, self.worker
         state = w.record
+        if state == "armed" and w.rec_takes:
+            state = "finish"
         if state != self.rec_shown:
             self.rec_shown = state
-            text = {"armed": "\u25cf Fire now", "recording": "\u25cf Recording"}.get(
-                state, "\u25cf Record")
+            text = {"armed": "\u25cf Fire now", "recording": "\u25cf Recording",
+                    "finish": "\u2713 Finish"}.get(state, "\u25cf Record")
             c.itemconfig(self.rec_bg, fill=CARD if state is None else RED)
             c.itemconfig(self.rec_txt, text=text, fill=RED if state is None else "white")
         n, text = w.record_note
@@ -2983,8 +3138,11 @@ class App:
         crouch = "  \u00b7  crouched" if w.crouched and s.crouch_mult != 1.0 else ""
         if w.record == "recording":
             state = ("Recording", "REC", RED, "Pull against the recoil, let go to finish")
+        elif w.record and w.rec_takes:
+            state = ("Record", "REC", RED, f"Spray again ({len(w.rec_takes) + 1} of {REC_TAKES}),"
+                                           f" or click Finish")
         elif w.record:
-            state = ("Record", "REC", RED, f"Spray once ({how}) to record")
+            state = ("Record", "REC", RED, f"Spray ({how}) to record, 1 of {REC_TAKES}")
         elif not s.enabled:
             state = ("Off", "OFF", MUTED, "Macro is switched off")
         elif w.pulling:

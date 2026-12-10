@@ -1,5 +1,6 @@
-"""Recording a pattern: you spray once countering the recoil by hand, and
-the mouse's movement becomes the pull, Strength curve and Sideways pattern."""
+"""Recording a pattern: you spray (up to 3 times) countering the recoil by
+hand, and the mouse's movement becomes the pull, Strength curve and
+Sideways pattern."""
 
 import ctypes
 import math
@@ -47,9 +48,10 @@ def true_path(speed, ms):
     return pts
 
 
-def replay(vals, ms, mult=1.0):
+def replay(vals, ms, mult=1.0, limit=False):
     return ui.pull_path(vals["pull_x"], vals["pull_y"], vals["step_ms"], ms / 1000.0, 1.0, mult,
-                        vals["delay_ms"], 0.0, vals["curve"], vals["drift"])
+                        vals["delay_ms"], vals["limit_ms"] if limit else 0.0,
+                        vals["curve"], vals["drift"])
 
 
 def worst_miss(vals, speed, ms, mult=1.0):
@@ -85,13 +87,43 @@ class FromRecordingTest(unittest.TestCase):
             vals, _info = ui.pattern_from_recording(hand(lambda t: (0, 0.2), ms), ms, 50)
             self.assertEqual(vals["curve"], (), ms)
 
-    def test_up_at_first_still_covers_the_same_ground(self):
-        # Strength can't go below 0%: the moving-up part is left out, and
-        # the pull still ends where you did.
+    def test_moving_up_before_pulling_down_is_left_out(self):
+        # Recoil only kicks up: moving up first was aiming, not recoil. The
+        # pull starts when you started pulling down, and covers what you
+        # pulled down from there (300 px, not 280; the smoothing that takes
+        # out hand shake rounds the turn a little).
         def speed(t):
             return 0.0, (-0.1 if t < 200 else 0.3)
         vals, _info = ui.pattern_from_recording(hand(speed, 1200), 1200, 50)
-        self.assertAlmostEqual(replay(vals, 1200)[-1][1], 280, delta=1.5)
+        path = replay(vals, 1200)
+        self.assertLessEqual(path[150][1], 3)
+        self.assertAlmostEqual(path[-1][1], 300, delta=5)
+
+    def test_pulling_too_far_then_back_up_is_not_pulled(self):
+        # The recoil needs 0.4 px/ms for 250 ms, then 0.15. Your hand went
+        # 30 px too far and came back up. The pull follows the recoil, not
+        # the overshoot, and never pulls up.
+        def need(t):
+            return 0.0, (0.4 if t < 250 else 0.15)
+
+        def speed(t):
+            x, y = need(t)
+            return x, y + (0.2 if 100 <= t < 250 else -0.3 if 250 <= t < 350 else 0.0)
+        vals, info = ui.pattern_from_recording(hand(speed, 1200), 1200, 50)
+        path = replay(vals, 1200)
+        self.assertTrue(all(b[1] >= a[1] for a, b in zip(path, path[1:])))
+        self.assertAlmostEqual(path[-1][1], 242.5, delta=1.5)  # where you ended
+        self.assertLessEqual(worst_miss(vals, need, 1200), 20.0)  # your hand: 30
+        self.assertIn(info["down"], (242, 243))
+
+    def test_stops_where_you_stopped(self):
+        # Past the end of the recording nothing is known: holding the last
+        # speed pulled into the floor. Stop after = the recording, rounded up.
+        for ms, limit in ((1000, 1000.0), (1430, 1500.0), (4980, 5000.0)):
+            vals, _info = ui.pattern_from_recording(hand(lambda t: (0.02, 0.2), ms), ms, 50)
+            self.assertEqual(vals["limit_ms"], limit)
+            path = replay(vals, ms + 800, limit=True)
+            self.assertEqual(path[-1], path[int(limit)])
 
     def test_kick_then_settle(self):
         def speed(t):
@@ -186,6 +218,53 @@ class FromRecordingTest(unittest.TestCase):
         self.assertEqual(info["down"], 100)
 
 
+class FromTakesTest(unittest.TestCase):
+    def test_what_the_sprays_share_counts(self):
+        # The same pull three times, one with a 60 px flick down at 400 ms:
+        # one spray alone would pull the flick, three leave it out.
+        def flick(t):
+            return 0.0, (6.0 if 400 <= t < 410 else 0.2)
+        steady = hand(lambda t: (0.0, 0.2), 1000)
+        flicked = hand(flick, 1000)
+        one, _ = ui.pattern_from_takes([(flicked, 1000, 1.0)], 50)
+        three, info = ui.pattern_from_takes(
+            [(steady, 1000, 1.0), (flicked, 1000, 1.0), (hand(lambda t: (0, 0.2), 1000, seed=2),
+                                                         1000, 1.0)], 50)
+        self.assertGreater(worst_miss(one, lambda t: (0, 0.2), 1000), 25)
+        self.assertLessEqual(worst_miss(three, lambda t: (0, 0.2), 1000), 3)
+        self.assertEqual((three["curve"], info["takes"]), ((), 3))
+        self.assertGreater(info["spread_px"], 40)  # the flicked spray was that far off
+
+    def test_two_sprays_meet_in_the_middle(self):
+        vals, _info = ui.pattern_from_takes([(hand(lambda t: (0, 0.2), 1000), 1000, 1.0),
+                                             (hand(lambda t: (0, 0.3), 1000), 1000, 1.0)], 50)
+        self.assertAlmostEqual(vals["pull_y"], 12.5, delta=0.2)
+
+    def test_length_is_the_shorter_middle_spray(self):
+        takes = [(hand(lambda t: (0, 0.2), ms), ms, 1.0) for ms in (800, 1300, 1000)]
+        vals, info = ui.pattern_from_takes(takes, 50)
+        self.assertEqual(info["ms"], 1000)
+        self.assertEqual(vals["limit_ms"], 1000.0)
+        self.assertAlmostEqual(vals["pull_y"], 10.0, delta=0.2)
+
+    def test_too_short_sprays_are_left_out(self):
+        takes = [(hand(lambda t: (0, 0.2), 1000), 1000, 1.0),
+                 (hand(lambda t: (0, 0.9), 150), 150, 1.0),
+                 ([], 1000, 1.0)]
+        vals, info = ui.pattern_from_takes(takes, 50)
+        self.assertEqual(info["takes"], 1)
+        self.assertAlmostEqual(vals["pull_y"], 10.0, delta=0.2)
+        self.assertIsNone(ui.pattern_from_takes(takes[1:], 50))
+
+    def test_each_multiplier_is_taken_out(self):
+        takes = [(hand(lambda t: (0, 0.2), 1000), 1000, 1.0),
+                 (hand(lambda t: (0, 0.4), 1000), 1000, 2.0),
+                 (hand(lambda t: (0, 0.1), 1000), 1000, 0.5)]
+        vals, info = ui.pattern_from_takes(takes, 50)
+        self.assertAlmostEqual(vals["pull_y"], 10.0, delta=0.2)
+        self.assertIsNone(info["mult"])  # not one multiplier: not reported
+
+
 class FakeRaw:
     """Stands in for rawmouse.RawMouse: moves come from the test."""
     instances = []
@@ -248,14 +327,76 @@ class RecordLoopTest(unittest.TestCase):
         s, worker, clock, inp = self.start()
         self.tap(clock, inp, 0.1, {VK_INSERT})
         self.spray(clock, inp, 0.5, 1000, lambda t: (0.0, 0.2))
+        seen = []
+        clock.at(1.6, lambda: seen.append((worker.record, worker.record_note[1], s.pull_y)))
+        self.tap(clock, inp, 1.7, {VK_INSERT})  # finish after one spray
         worker._loop()
         self.assertEqual(inp.moves, [])  # no pull while recording
+        # Saved after the first spray, waiting for another.
+        self.assertEqual(seen[0][0], "armed")
+        self.assertTrue(seen[0][1].startswith("Spray 1 of 3 saved"), seen[0][1])
+        self.assertAlmostEqual(seen[0][2], 10.0, delta=0.2)
         self.assertIsNone(worker.record)
         self.assertFalse(FakeRaw.instances[-1].running)
         self.assertAlmostEqual(s.pull_y, 10.0, delta=0.2)
-        self.assertEqual((s.curve, s.drift, s.delay_ms, s.step_ms), ((), (), 0.0, 50.0))
-        self.assertTrue(s.notice[1].startswith("Recorded 1.0 s: 200 px down"), s.notice[1])
-        self.assertTrue(worker.record_note[1].startswith("Recorded 1.0 s"))
+        self.assertEqual((s.curve, s.drift, s.delay_ms, s.step_ms, s.limit_ms),
+                         ((), (), 0.0, 50.0, 1000.0))
+        self.assertTrue(s.notice[1].startswith("Recorded 1 spray, 1.0 s: 200 px down"),
+                        s.notice[1])
+        self.assertIn("Stops after 1.0 s", s.notice[1])
+        self.assertTrue(worker.record_note[1].startswith("Recorded 1 spray"))
+
+    def test_three_sprays_finish_by_themselves_and_a_flick_is_left_out(self):
+        s, worker, clock, inp = self.start(seconds=5.6)
+        worker.record_request = True
+
+        def flick(t):  # an aim flick 40 px right in the second spray only
+            return (4.0 if 500 <= t < 510 else 0.0), 0.2
+        self.spray(clock, inp, 0.3, 1000, lambda t: (0.0, 0.2))
+        self.spray(clock, inp, 1.6, 1100, flick)
+        self.spray(clock, inp, 3.0, 950, lambda t: (0.0, 0.2))
+        clock.at(4.3, lambda: inp.held.update(BOTH))  # back to pulling, for 1.3 s
+        worker._loop()
+        self.assertIsNone(worker.record)
+        self.assertAlmostEqual(s.pull_y, 10.0, delta=0.2)
+        self.assertEqual(s.drift, ())             # the flick is gone
+        self.assertEqual(s.limit_ms, 1000.0)       # the middle length
+        self.assertTrue(s.notice[1].startswith("Recorded 3 sprays, 1.0 s"), s.notice[1])
+        self.assertAlmostEqual(inp.total()[1], 200, delta=3)
+        self.assertEqual(inp.total()[0], 0)
+
+    def test_one_undo_step_for_all_the_sprays(self):
+        s, worker, clock, inp = self.start(seconds=4.0)
+        s.checkpoint()
+        before = s._snapshot()
+        worker.record_request = True
+        self.spray(clock, inp, 0.3, 1000, lambda t: (0.0, 0.2))
+        self.spray(clock, inp, 1.5, 900, lambda t: (0.0, 0.3))
+        self.spray(clock, inp, 2.6, 1000, lambda t: (0.0, 0.25))
+        worker._loop()
+        self.assertIsNone(worker.record)
+        self.assertNotEqual(s._snapshot(), before)
+        s.checkpoint()
+        self.assertTrue(s.undo())
+        self.assertEqual(s._snapshot(), before)
+
+    def test_switching_guns_between_sprays_finishes_the_recording(self):
+        s = ui.Settings()
+        s.add_gun("SMG")
+        smg = s._snapshot()
+        s.use_gun(ui.FIRST_GUN)
+        s, worker, clock, inp = self.start(s, seconds=3.0)
+        worker.record_request = True
+        self.spray(clock, inp, 0.3, 1000, lambda t: (0.0, 0.2))
+        clock.at(1.5, lambda: s.use_gun("SMG"))
+        self.spray(clock, inp, 1.8, 1000, lambda t: (0.0, 0.6))
+        worker._loop()
+        self.assertIsNone(worker.record)
+        self.assertIn("for Gun 1", s.notice[1])
+        self.assertIn("Stops after 1.0 s", s.notice[1])  # Gun 1's, not the SMG's
+        self.assertEqual(s._snapshot(), smg)  # the SMG is as it was
+        s.use_gun(ui.FIRST_GUN)
+        self.assertAlmostEqual(s.pull_y, 10.0, delta=0.2)
 
     def test_record_from_the_window_and_undo(self):
         s, worker, clock, inp = self.start()
@@ -285,6 +426,8 @@ class RecordLoopTest(unittest.TestCase):
         self.spray(clock, inp, 0.3, 120, lambda t: (0.0, 0.3))
         self.spray(clock, inp, 1.0, 900, lambda t: (0.0, 0.2))
         clock.at(0.6, lambda: self.assertEqual(worker.record, "armed"))
+        clock.at(0.6, lambda: self.assertEqual(worker.rec_takes, []))
+        self.tap(clock, inp, 2.1, {VK_INSERT})
         worker._loop()
         self.assertIsNone(worker.record)
         self.assertAlmostEqual(s.pull_y, 10.0, delta=0.2)
@@ -304,9 +447,11 @@ class RecordLoopTest(unittest.TestCase):
         s, worker, clock, inp = self.start()
         worker.record_request = True
         self.spray(clock, inp, 0.2, 1000, lambda t: (0.0, 0.2))
+        clock.at(1.2, lambda: self.tap(clock, inp, 0.0, {VK_INSERT}))  # finish after 1 take
         clock.at(1.6, lambda: inp.held.update(BOTH))
         worker._loop()
-        self.assertAlmostEqual(inp.total()[1], 0.2 * 1400, delta=3)
+        # held 1.4 s, but the pull stops where the recording did (1.0 s)
+        self.assertAlmostEqual(inp.total()[1], 200, delta=3)
 
     def test_press_already_held_when_armed_is_not_recorded(self):
         s, worker, clock, inp = self.start()
@@ -328,10 +473,12 @@ class RecordLoopTest(unittest.TestCase):
         s, worker, clock, inp = self.start(seconds=8.0)
         worker.record_request = True
         self.spray(clock, inp, 0.2, 6000, lambda t: (0.0, 0.1))
+        self.tap(clock, inp, 6.5, {VK_INSERT})
         worker._loop()
         self.assertIsNone(worker.record)
         self.assertEqual(inp.moves, [])
-        self.assertIn("Recorded 5.0 s", s.notice[1])
+        self.assertIn("Recorded 1 spray, 5.0 s", s.notice[1])
+        self.assertEqual(s.limit_ms, 5000.0)
 
     def test_raw_input_refused_is_reported(self):
         FakeRaw.fail = True
@@ -382,6 +529,30 @@ class RawMouseTest(unittest.TestCase):
         self.assertEqual(r.since(1.5, 2.5), [(0.0, 1, 2), (0.5, 1, 2)])
         r.clear()
         self.assertEqual(r.since(0.0), [])
+
+    def moves(self, device, start=0.0, n=200, dy=1, every=0.001, late=0.0):
+        return [(start + i * every + late, 0, dy, device) for i in range(n)]
+
+    def test_a_mouse_seen_twice_counts_once(self):
+        # One mouse showing up as two devices: every move comes on both.
+        main = self.moves(7, n=201)
+        copy = self.moves(9, late=0.0004)
+        kept = rawmouse.main_moves(sorted(main + copy))
+        self.assertEqual(sum(p[2] for p in kept), 201)
+        self.assertEqual({p[3] for p in kept}, {7})
+
+    def test_a_device_that_hardly_moved_is_left_out(self):
+        main = self.moves(7)
+        pad = self.moves(3, start=0.0005, n=20)  # a touchpad brushed
+        kept = rawmouse.main_moves(sorted(main + pad))
+        self.assertEqual({p[3] for p in kept}, {7})
+
+    def test_since_keeps_the_main_mouse(self):
+        r = rawmouse.RawMouse()
+        for t, dx, dy, dev in sorted(self.moves(7) + self.moves(9, late=0.0002, n=150)):
+            r.add(t, dx, dy, dev)
+        self.assertEqual(sum(p[2] for p in r.since(0.0)), 200)
+        self.assertEqual(r.devices, {7: 200, 9: 150})
 
     @unittest.skipIf(sys.platform == "win32", "Windows really starts it")
     def test_start_fails_cleanly_without_windows(self):

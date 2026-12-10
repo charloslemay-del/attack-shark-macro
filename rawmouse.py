@@ -7,8 +7,13 @@ in counts, even while the game is in front. Moves that programs make
 (pen tablets, remote desktop).
 
 A thread owns a hidden window that Windows sends the input to, and keeps
-(time, dx, dy) for every report. Start it when recording is armed and stop
-it when done: at 1000 reports a second it is not free.
+(time, dx, dy, device) for every report. Start it when recording is armed
+and stop it when done: at 1000 reports a second it is not free.
+
+Every report says which device sent it. `since` keeps only the mouse that
+moved most: a touchpad brushed meanwhile, or a mouse that shows up as two
+devices and reports each move on both, would add movement you didn't make
+with the mouse you fire with.
 """
 
 import collections
@@ -30,6 +35,7 @@ MOUSE_MOVE_ABSOLUTE = 0x01
 HID_USAGE_PAGE_GENERIC = 0x01
 HID_USAGE_GENERIC_MOUSE = 0x02
 MAX_SAMPLES = 60000            # 7.5 s at 8000 reports a second
+THREAD_PRIORITY_HIGHEST = 2    # stamp each report when it comes, not after other work
 
 
 class RAWINPUTDEVICE(ctypes.Structure):
@@ -75,6 +81,8 @@ user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WP
                                       wintypes.LPARAM]
 user32.PostThreadMessageW.restype = wintypes.BOOL
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.GetCurrentThread.restype = wintypes.HANDLE
+kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
 
 
 def _last_error():
@@ -93,10 +101,29 @@ def mouse_move(raw):
     return raw.mouse.lLastX, raw.mouse.lLastY
 
 
+def devices(moves):
+    """{device: how far it moved (|dx| + |dy|)} for (t, dx, dy, device) moves."""
+    out = {}
+    for _t, dx, dy, dev in moves:
+        out[dev] = out.get(dev, 0) + abs(dx) + abs(dy)
+    return out
+
+
+def main_moves(moves):
+    """The moves of the device that moved most, from (t, dx, dy, device)
+    moves."""
+    totals = devices(moves)
+    if len(totals) <= 1:
+        return list(moves)
+    main = max(totals, key=totals.get)
+    return [p for p in moves if p[3] == main]
+
+
 class RawMouse:
     """Keeps every move of the real mouse while running."""
 
     def __init__(self):
+        self.devices = {}  # device -> how far it moved, at the last since()
         self.lock = threading.Lock()
         self.samples = collections.deque(maxlen=MAX_SAMPLES)
         self.error = ""
@@ -133,16 +160,19 @@ class RawMouse:
 
     def since(self, t0, t1=float("inf")):
         """[(seconds after t0, dx, dy)] for every move from t0 to t1
-        (time.perf_counter() times)."""
+        (time.perf_counter() times) of the mouse that moved most then."""
         with self.lock:
-            return [(t - t0, dx, dy) for t, dx, dy in self.samples if t0 <= t < t1]
+            moves = [p for p in self.samples if t0 <= p[0] < t1]
+        self.devices = devices(moves)
+        return [(t - t0, dx, dy) for t, dx, dy, _dev in main_moves(moves)]
 
-    def add(self, t, dx, dy):
+    def add(self, t, dx, dy, device=1):
         with self.lock:
-            self.samples.append((t, dx, dy))
+            self.samples.append((t, dx, dy, device))
 
     def _run(self):
         self._tid = kernel32.GetCurrentThreadId()
+        kernel32.SetThreadPriority(kernel32.GetCurrentThread(), THREAD_PRIORITY_HIGHEST)
         # A plain hidden window (never shown): Windows sends the input to it.
         hwnd = user32.CreateWindowExW(0, "STATIC", "Attack Shark raw mouse", 0, 0, 0, 0, 0,
                                       None, None, None, None)
@@ -171,7 +201,7 @@ class RawMouse:
                     if got != 0xFFFFFFFF and got >= ctypes.sizeof(raw):
                         move = mouse_move(raw)
                         if move:
-                            self.add(t, *move)
+                            self.add(t, move[0], move[1], raw.header.hDevice)
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))  # lets Windows free the input
         finally:
