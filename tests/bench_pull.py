@@ -11,6 +11,7 @@ screen moves. The buttons are "held" for 397 ms and "released" for
     py tests\\bench_pull.py --app --seconds 60 --only load
     py tests\\bench_pull.py --spray      (with the spray features on, see SPRAY)
     py tests\\bench_pull.py --pattern    (a busy recoil pattern, see PATTERN; 1 s presses)
+    py tests\\bench_pull.py --fast       (a recorded pattern peaking at 1214 px/s, see FAST)
 
 --app runs the whole window (hidden, no tray icon, no HUD) instead of the
 macro thread alone, so the window's own timer and threads are measured
@@ -63,6 +64,11 @@ PATTERN = {"delay_ms": 30.0, "limit_ms": 1000.0,
            "curve": ((0.0, 120.0), (120.0, 100.0), (300.0, 70.0), (500.0, 90.0),
                      (800.0, 60.0)),
            "drift": ((0.0, 0.0), (200.0, 1.5), (450.0, -1.5), (700.0, 1.0))}
+# --fast: the owner's recorded pattern that showed "Peaks at 1214 px/s":
+# 18.81 every 31 ms, 200% at the start. Above ~1000 px/s the old 3 px per
+# move cap fell short whenever Windows woke the thread late.
+FAST_PULL_Y, FAST_STEP_MS = 18.81, 31.0
+FAST = {"limit_ms": 1000.0, "curve": ((0.0, 200.0), (300.0, 120.0), (800.0, 60.0))}
 
 
 def ideal_path(spray, axis=1):
@@ -276,11 +282,17 @@ def main():
     ap.add_argument("--spray", action="store_true", help="turn every spray feature on")
     ap.add_argument("--pattern", action="store_true",
                     help="a busy recoil pattern with a sideways part, 1 s presses")
+    ap.add_argument("--fast", action="store_true",
+                    help="a recorded pattern peaking at 1214 px/s, 1 s presses")
     args = ap.parse_args()
     spray = dict(SPRAY) if args.spray else None
+    global HOLD_S, CYCLE_S, PULL_Y, STEP_MS, SPRAY_SENS
     if args.pattern:
-        global HOLD_S, CYCLE_S
         spray, HOLD_S = dict(PATTERN), 1.1
+        CYCLE_S = RELEASE_S + HOLD_S
+    if args.fast:
+        spray, HOLD_S, SPRAY_SENS = dict(FAST), 1.1, 1.0
+        PULL_Y, STEP_MS = FAST_PULL_Y, FAST_STEP_MS
         CYCLE_S = RELEASE_S + HOLD_S
     results = {}
     if args.only != "load":
