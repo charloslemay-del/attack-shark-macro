@@ -42,19 +42,6 @@ class RealWindowsTest(unittest.TestCase):
         th.join()
         self.assertEqual(got, [True, m.THREAD_PRIORITY_TIME_CRITICAL])
 
-    def test_window_thread_priority_level(self):
-        import threading
-        got = []
-
-        def body():
-            got.append(m.raise_thread_priority(m.THREAD_PRIORITY_HIGHEST))
-            got.append(m.kernel32.GetThreadPriority(m.kernel32.GetCurrentThread()))
-
-        th = threading.Thread(target=body)
-        th.start()
-        th.join()
-        self.assertEqual(got, [True, m.THREAD_PRIORITY_HIGHEST])
-
     def test_foreground_exe(self):
         exe = m.foreground_exe()
         self.assertIsInstance(exe, str)

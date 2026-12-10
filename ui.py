@@ -875,11 +875,6 @@ class Hud:
 class App:
     def __init__(self, root):
         self.root = root
-        # The window's thread shares Python's interpreter lock with the pull
-        # thread. If a busy game pre-empted it while it held the lock, the
-        # pull thread would have to wait, so it runs a little above normal
-        # programs too. It is idle almost all the time.
-        m.raise_thread_priority(m.THREAD_PRIORITY_HIGHEST)
         self.s = Settings()
         self.s.load()
         self.worker = MacroWorker(self.s)
