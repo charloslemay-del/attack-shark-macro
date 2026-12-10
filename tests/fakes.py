@@ -1,0 +1,83 @@
+"""A fake clock and fake keyboard/mouse for driving MacroWorker._loop."""
+
+import macro as m
+import ui
+
+
+class FakeTime:
+    """Stands in for the `time` module inside ui.py.
+
+    sleep() moves the clock forward instead of waiting, plus `overhead`
+    seconds to model a real OS waking the thread a bit late. When the clock
+    passes `until`, it sets the worker's stop event so the loop exits.
+    """
+
+    def __init__(self, worker, until, overhead=0.0):
+        self.now = 1000.0
+        self.worker = worker
+        self.until = self.now + until
+        self.overhead = overhead
+        self.hooks = []  # (time, fn): run once when the clock reaches time
+
+    def perf_counter(self):
+        return self.now
+
+    monotonic = perf_counter
+
+    def at(self, seconds, fn):
+        self.hooks.append((self.now + seconds, fn))
+
+    def sleep(self, seconds):
+        self.now += seconds + self.overhead
+        for item in list(self.hooks):
+            if self.now >= item[0]:
+                self.hooks.remove(item)
+                item[1]()
+        if self.now >= self.until:
+            self.worker.stop_event.set()
+
+
+class FakeInput:
+    """Keys held down, Caps Lock state, and every mouse move sent."""
+
+    def __init__(self):
+        self.held = set()
+        self.caps = True
+        self.moves = []
+        self.blocked = False
+
+    def is_pressed(self, vk):
+        return vk in self.held
+
+    def is_capslock_on(self):
+        return self.caps
+
+    def move_rel(self, dx, dy):
+        if self.blocked:
+            raise PermissionError("SendInput blocked (Windows error 5)")
+        self.moves.append((dx, dy))
+
+    def hold_buttons(self):
+        self.held |= {m.VK_LBUTTON, m.VK_RBUTTON}
+
+    def release_buttons(self):
+        self.held -= {m.VK_LBUTTON, m.VK_RBUTTON}
+
+    def total(self):
+        return (sum(d[0] for d in self.moves), sum(d[1] for d in self.moves))
+
+
+def patch(testcase, settings, seconds, overhead=0.0):
+    """Wire a MacroWorker to fakes. Returns (worker, clock, inputs)."""
+    inp = FakeInput()
+    saved = (ui.time, m.is_pressed, m.is_capslock_on, m.move_rel)
+    m.is_pressed, m.is_capslock_on, m.move_rel = inp.is_pressed, inp.is_capslock_on, inp.move_rel
+    worker = ui.MacroWorker(settings)
+    clock = FakeTime(worker, seconds, overhead)
+    ui.time = clock
+
+    def restore():
+        ui.time, m.is_pressed, m.is_capslock_on, m.move_rel = saved
+
+    testcase.addCleanup(restore)
+    return worker, clock, inp
