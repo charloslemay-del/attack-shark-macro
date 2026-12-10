@@ -37,12 +37,18 @@ real mouse or keyboard.
   999 at 3 ms). Everything at or under 1000 px/s is exact. Not changed: it is
   the safety cap, and real settings are far below it (230 px/s).
 
+## Cycle 4: console version kept moving after you let go (bug)
+- **Found:** `macro.py` slept a whole step, then moved without re-checking the
+  buttons. With a 1000 ms step that is one more move up to a second after
+  release. Same bug in `Program.cs`.
+- **Did:** re-check both buttons after the wait; skip the move if either was
+  released. 4 tests for `macro.main()` (speed, release, Caps Lock, hotkeys);
+  the release test failed before (3 moves, expected 2). `Program.cs` still
+  compiles (mono `mcs -langversion:5`); not run on Windows.
+
 ## Ideas for next cycles (ranked)
-1. macro.py (console version): after releasing the buttons it still moves
-   once, up to a full step interval later (sleeps, then moves without
-   re-checking). Bug.
-2. macro.py: `precise_sleep` waits at most 100 ms on the timer, then
+1. macro.py: `precise_sleep` waits at most 100 ms on the timer, then
    busy-spins the rest, so step intervals above 100 ms burn a full CPU core.
-3. ui.py: Caps Lock "Armed/Standby" HUD pops up every time Caps Lock is
+2. ui.py: Caps Lock "Armed/Standby" HUD pops up every time Caps Lock is
    toggled, even while typing in chat. Possible UX friction (check with user).
-4. Program.cs (C# port) has no tests and has never run on Windows.
+3. Program.cs (C# port) has no tests and has never run on Windows.

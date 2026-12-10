@@ -261,6 +261,10 @@ def main() -> None:
             if caps and is_pressed(VK_RBUTTON) and is_pressed(VK_LBUTTON):
                 try:
                     precise_sleep(step_ms)
+                    # Let go during the wait? Then don't move (up to a whole
+                    # step after release, which is a full second at 1000 ms).
+                    if not (is_pressed(VK_RBUTTON) and is_pressed(VK_LBUTTON)):
+                        continue
                     # Accumulate fractional pull so sub-1 strengths still work.
                     acc_x += pull_x
                     acc_y += pull_y

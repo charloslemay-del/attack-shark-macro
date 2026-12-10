@@ -265,6 +265,8 @@ class AttackSharkMacro
                         try
                         {
                             PreciseSleep(stepMs);
+                            // Let go during the wait? Then don't move.
+                            if (!(IsPressed(VK_RBUTTON) && IsPressed(VK_LBUTTON))) continue;
                             // Accumulate fractional pull so sub-1 strengths still work.
                             accX += pullX;
                             accY += pullY;
