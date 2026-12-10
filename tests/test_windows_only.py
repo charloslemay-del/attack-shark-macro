@@ -6,6 +6,7 @@ import unittest
 
 import winstub  # noqa: F401
 import macro as m
+import rawmouse
 import tray
 
 ON_WINDOWS = sys.platform == "win32"
@@ -46,6 +47,26 @@ class RealWindowsTest(unittest.TestCase):
         exe = m.foreground_exe()
         self.assertIsInstance(exe, str)
         self.assertTrue(exe == "" or exe.endswith(".exe"), exe)
+
+    def test_foreground_is_own_answers(self):
+        self.assertIn(m.foreground_is_own(), (True, False))
+
+    def test_raw_mouse_starts_and_stops(self):
+        raw = rawmouse.RawMouse()
+        self.assertTrue(raw.start(), raw.error)
+        time.sleep(0.1)
+        thread = raw._thread
+        raw.stop()
+        self.assertFalse(thread.is_alive())
+        self.assertIsInstance(raw.since(0.0), list)
+        # and again: registering a second time works
+        self.assertTrue(raw.start(), raw.error)
+        raw.stop()
+
+    def test_raw_input_sizes_match_windows(self):
+        import ctypes
+        self.assertEqual(ctypes.sizeof(rawmouse.RAWINPUTHEADER), 8 + 2 * ctypes.sizeof(ctypes.c_void_p))
+        self.assertEqual(ctypes.sizeof(rawmouse.RAWMOUSE), 24)
 
 
 if __name__ == "__main__":
