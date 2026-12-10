@@ -302,6 +302,60 @@ real mouse or keyboard.
   crouch key, left click for hip fire) cost about 0.1% at most.
 - Tests: 287 (84 more).
 
+## Recording accuracy (owner: "sometimes it pulls too much down or to the side")
+Owner's answers: almost every recording, early and late in the spray,
+"medium" off (not double), and no pulling by hand while testing.
+- **Found:**
+  1. Past the end of the recording the pattern held its last speed for as
+     long as you fired. The last 100 ms of a spray are often a catch-up
+     pull, so a longer spray than the recorded one went into the floor.
+     The pattern now stops where the recording did (Stop after = its
+     length, rounded up to 0.1 s).
+  2. Strength can't go below 0%, so moving the mouse back up (fixing an
+     overshoot) was cut to 0 while the overshoot itself stayed in, and the
+     whole pull was scaled to the total. Now the vertical path is made
+     never to go back up first (least-squares, pool adjacent violators):
+     an overshoot and its fix meet in the middle. Moving up before you
+     start pulling down is aiming and is left out.
+  3. One spray carries every slip and flick. Recording now takes up to 3
+     sprays (Finish after 1 or 2 keeps what you have) and uses the middle
+     of their speeds at every moment, so a flick in one spray is gone. The
+     pattern lasts as long as the shorter middle spray.
+  4. Raw input counted every mouse device; a touchpad brushed or a mouse
+     that shows up twice added movement. Only the device that moved most
+     counts now. The raw input thread runs at high priority so moves are
+     stamped when they come.
+  5. Each spray updates the pattern, but the whole recording is one undo
+     step. Switching guns mid-recording finishes it for the gun you started
+     with (before, the next spray would have gone to the new gun).
+- **Measured** (`tests/bench_record.py`: a simulated player with 150 ms
+  reaction lag, partial muscle memory, 9 Hz shake and an aim move at the
+  start, 2 guns x 8 players; px between crosshair and target when the
+  pattern plays):
+
+  | | first 0.5 s | after | worst | down |
+  |---|---|---|---|---|
+  | the player by hand | 15.5 | 26.7 | 52.5 | -4.5 |
+  | before, played as long as recorded | 25.3 | 33.1 | 55.1 | -24.0 |
+  | now, 1 spray | 15.0 | 19.7 | 48.2 | -8.0 |
+  | now, 3 sprays | 16.0 | 18.9 | 48.7 | -9.2 |
+  | before, played longer than recorded | 25.3 | 64.8 | 210.3 | +1.6 |
+  | now, 1 spray, longer | 15.0 | 30.0 | 87.2 | -6.0 |
+  | now, holding the last speed instead of stopping | 15.1 | 61.8 | 233.2 | +19.3 |
+  | before, a flick in the spray | 24.4 | 35.0 | 63.7 | -17.9 |
+  | now, 3 sprays, a flick in one | 15.5 | 20.2 | 51.5 | -7.4 |
+
+  The pattern now beats the player's own aim after the first 0.5 s (the
+  shake is gone); in the first 0.5 s both are limited by the reaction lag
+  that is in the recording. 3 sprays only help when a spray has a slip in
+  it; the simulated player makes the same mistakes every time.
+  Tried and dropped: the lower envelope of the path instead of the
+  least-squares one (pulls short: -14.8 px), half way between the upper
+  and lower envelopes (same as least squares), and telling a duplicate
+  mouse from one that takes turns between two connections by timing (the
+  two look the same when the copies come half a report late).
+- Tests: 300 (13 more).
+
 ## Ideas for next cycles (ranked)
 1. Copy a pattern from one gun or profile to another; import/export a
    pattern as text to share it.

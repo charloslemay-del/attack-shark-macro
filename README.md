@@ -32,7 +32,7 @@ These are the defaults. To change any of them (the arm key too), click **⚙ Set
 | **F11 / F12** | Pull slower / faster (step interval +/- 10 ms, 10 to 1000 ms) |
 | **F3 / Shift+F3** | Next / previous scope (1x, 2x, 3x, 4x, 6x), each with its own pull multiplier |
 | **F2 / Shift+F2** | Next / previous gun of the profile |
-| **Insert** | Record a pattern (press again to cancel) |
+| **Insert** | Record a pattern (press again to finish, or to cancel before the first spray) |
 | Your weapon keys (say **1**, **2**) | Pick that gun, while armed, if you set them (see Guns) |
 | **Ctrl** (held) | Crouch: the pull is x the crouch multiplier (1.00 = no change; key and tap-to-toggle in Settings) |
 
@@ -54,7 +54,10 @@ Defaults: horizontal 0, vertical 0.5, step = 100 ms (about 5 px per second down)
   - *Start delay*: no pull for the first few ms after you fire, since most guns don't kick until the second shot.
   - *Stop after*: stop pulling after this long (off = never), about when the magazine runs out, so holding the buttons doesn't drag your aim into the floor.
   - Profiles made with the older *Change after* / *Then pull at* sliders load as the same pattern (three points), so they pull exactly as before.
-  - **● Record** makes the pattern for you. Click it (or press Insert in the game), then spray once while pulling against the recoil by hand, like you would without the macro. When you let go, the macro turns how your mouse moved into *Vertical pull*, the *Strength* curve and the *Sideways* pattern (Horizontal goes to 0, Start delay to 0; up to 5 s). The message under the graph says how close the new pattern's path is to yours. It doesn't pull while recording, and you don't have to arm it first. It reads the real mouse (raw input), so your own movement counts and the macro's doesn't; the multiplier in use (scope, hip fire, crouch) is taken out. If you started pulling late, the graph shows that too: drag the first points up. Ctrl+Z puts the old pattern back.
+  - **● Record** makes the pattern for you. Click it (or press Insert in the game), then spray while pulling against the recoil by hand, like you would without the macro. When you let go, the macro turns how your mouse moved into *Vertical pull*, the *Strength* curve and the *Sideways* pattern (Horizontal goes to 0, Start delay to 0; up to 5 s), and *Stop after* to how long you sprayed: past that it knows nothing, so it stops instead of guessing. Record a full spray if you want the whole magazine covered.
+    - Spray **3 times** for the best result: at every moment the pattern takes the middle of your 3 sprays, so a flick or a slip in one of them is left out. After 1 or 2 sprays you can click **✓ Finish** (or press Insert) to keep what you have. Each spray updates the pattern right away, and Ctrl+Z puts the old one back in one step.
+    - Recoil only kicks up, so moving the mouse back up during a spray was fixing an overshoot: the pattern follows what you meant, not the overshoot. Moving up before you started pulling down counts as aiming and is left out.
+    - The message under the graph says how close the new pattern's path is to yours, and how much your sprays differed. It doesn't pull while recording, and you don't have to arm it first. It reads the real mouse (raw input), only the one that moved most, so your own movement counts and the macro's doesn't; the multiplier in use (scope, hip fire, crouch) is taken out. Switching guns finishes the recording for the gun you started with.
 - **Aim** (Settings window, for every profile): a *sensitivity multiplier* (changed your in-game sens to half? set 2) and a pull multiplier per *scope*. Switch scopes with F3; the current one shows in the status card.
 - **Crouch and hip fire** (Settings window, for every profile):
   - *Crouch key* (Ctrl by default; Shift, Alt, C and so on work) and *Crouch multiplier*: while crouched the pull is multiplied by it, since most guns kick less crouched (try 0.70). *Tap to crouch* is for games where the key toggles crouching. A toggle can get out of step if the game stands you up (jumping, sprinting): tap twice to fix it.
