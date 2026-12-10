@@ -363,7 +363,7 @@ REC_MIN_MS = 250.0            # shorter is a click, not a spray
 REC_MIN_COUNTS = 5            # the mouse hardly moved: nothing to learn
 REC_SMOOTH_DATA = 6           # bins each side: 130 ms, takes out most hand shake (8-12 Hz)
 REC_SMOOTH = 8                # ... and 170 ms for where the lines miss most
-REC_SMOOTH_RISING = 3         # 70 ms, after taking out overshoots
+REC_SMOOTH_RISING = 30        # 610 ms, down only, after taking out overshoots
 REC_GAP = 5                   # bins between pattern points at least (50 ms)
 REC_TOL_PCT = 4.0             # how close the Strength points follow what you did
 REC_TOL_SIDE = 0.05           # ... and the Sideways points (px per step)
@@ -467,6 +467,9 @@ def _rising(values):
     return out
 
 
+REC_ONSET_PX = 0.5            # down from the start (px) that counts as starting to pull
+
+
 def _median(values):
     v = sorted(values)
     h = len(v) // 2
@@ -568,8 +571,18 @@ def pattern_from_takes(takes, step_ms):
         path_y.append(path_y[-1] + vy[k] * width[k])
     low = min(range(n + 1), key=lambda j: path_y[j])
     down = _rising([path_y[low]] * low + path_y[low:])
-    vy = _smooth([(down[k + 1] - down[k]) / width[k] for k in range(n)],
-                 REC_SMOOTH_RISING, width)
+    # Then smoothed a lot: a gun's pull down kicks in and then holds or
+    # eases off, but a hand catching up with it goes strong, nothing,
+    # strong, nothing, which played back shakes the aim up and down. Only
+    # from where you started pulling, so the pull doesn't start before you.
+    vy = [(down[k + 1] - down[k]) / width[k] for k in range(n)]
+    start = next((k for k in range(n) if down[k + 1] - down[0] > REC_ONSET_PX), n)
+    vy = [0.0] * start + _smooth(vy[start:], REC_SMOOTH_RISING, width[start:])
+    goal_y = [0.0]  # the path the pull is made to follow
+    for k in range(n):
+        goal_y.append(goal_y[-1] + vy[k] * width[k])
+    if goal_y[-1] > 0:
+        goal_y = [y * (down[-1] - down[0]) / goal_y[-1] for y in goal_y]
     want_x, want_y = path_x[-1], down[-1] - down[0]
     # What each spray did, and the middle of them, for the report.
     paths = [_take_path(smp, mult, ms) for smp, take_ms, mult in good if take_ms >= ms]
@@ -627,13 +640,13 @@ def pattern_from_takes(takes, step_ms):
     edges = [0.0]
     for w_ in width:
         edges.append(edges[-1] + w_)
-    err = max(math.hypot(path[i][0] - path_x[k], path[i][1] - (down[k] - down[0]))
+    err = max(math.hypot(path[i][0] - path_x[k], path[i][1] - goal_y[k])
               for k in range(n + 1) for i in [min(len(path) - 1, int(round(edges[k])))])
     cleaned = 0.0
     for t, (_x, y) in zip(_check_times(ms), mine):
         k = min(n - 1, bisect.bisect_right(edges, t) - 1)
         f = (t - edges[k]) / width[k]
-        cleaned = max(cleaned, abs(y - (down[k] + (down[k + 1] - down[k]) * f - down[0])))
+        cleaned = max(cleaned, abs(y - (goal_y[k] + (goal_y[k + 1] - goal_y[k]) * f)))
     mults = sorted({mult for _s, _t, mult in good})
     info = {"ms": ms, "limit_ms": limit, "right": round(want_x), "down": round(want_y),
             "error_px": err, "spread_px": spread, "cleaned_px": cleaned, "takes": len(good),
@@ -641,6 +654,46 @@ def pattern_from_takes(takes, step_ms):
             "mult": mults[0] if len(mults) == 1 else None,
             "points": (len(curve), len(drift)), "too_fast": too_fast}
     return vals, info
+
+
+SMOOTH_OUT = {"curve": REC_SMOOTH_RISING, "drift": 20}  # bins each side
+
+
+def smooth_out(tab, points):
+    """A pattern with the back-and-forth taken out ("Smooth out" in the
+    graph's menu), e.g. one recorded before recordings were smoothed:
+    strong, nothing, strong... shakes the aim. Same total pull up to the
+    last point, then the same value held as before; Strength stays 0
+    where it started at 0."""
+    points = tuple(points)
+    if len(points) < 3:
+        return points
+    ts = [p[0] for p in points]
+    radius = SMOOTH_OUT[tab]
+    # Past the last point the value holds: smooth into it, not into an edge.
+    n = min(int(PATTERN_T_MAX // PATTERN_T_STEP), int(ts[-1] // PATTERN_T_STEP) + radius) + 1
+    vals = [_interp(points, ts, k * PATTERN_T_STEP, 0.0) for k in range(n)]
+    start = 0
+    if tab == "curve":
+        start = next((k for k, v in enumerate(vals) if v > 1.0), n)
+    out = vals[:start] + _smooth(vals[start:], radius)
+    if tab == "curve":
+        got = sum(out)
+        out = [v * sum(vals) / got for v in out] if got > 0 else out
+        lo, hi, tol = STRENGTH_MIN, STRENGTH_MAX, REC_TOL_PCT
+    else:
+        out = [v + (sum(vals) - sum(out)) / n for v in out]
+        lo, hi, tol = DRIFT_MIN, DRIFT_MAX, REC_TOL_SIDE
+    if start > 1:  # no pull up to there: lines from a 0 point there
+        pts = [(0, 0.0)] + [(k + start - 1, v) for k, v in
+                            _fit_points(out[start - 1:], [1.0] * (n - start + 1), tol,
+                                        PATTERN_MAX_POINTS - 1)]
+        pts[1] = (pts[1][0], 0.0)
+    else:
+        pts = _fit_points(out, [1.0] * n, tol)
+    if tab == "curve":
+        return tuple((k * PATTERN_T_STEP, float(round(_clamp(v, lo, hi)))) for k, v in pts)
+    return tuple((k * PATTERN_T_STEP, round(_clamp(v, lo, hi), 2)) for k, v in pts)
 
 
 FIELDS = ("pull_x", "pull_y", "step_ms", "jitter", "curve", "drift", "delay_ms", "limit_ms")
@@ -2621,8 +2674,13 @@ class App:
         menu = tk.Menu(self.root, tearoff=0)
         for label, pts in (CURVE_PRESETS if tab == "curve" else DRIFT_PRESETS):
             menu.add_command(label=label, command=lambda p=pts: s.set(**{tab: p}))
+        menu.add_separator()
+        cur = s.curve if tab == "curve" else s.drift
+        menu.add_command(label="Smooth out (less shaking)",
+                         state="normal" if len(cur) >= 3 else "disabled",
+                         command=lambda: s.set(**{tab: smooth_out(
+                             tab, s.curve if tab == "curve" else s.drift)}))
         if tab == "drift":
-            menu.add_separator()
             on = "normal" if s.drift else "disabled"
             menu.add_command(label="Mirror: swap left and right",
                              command=lambda: s.set(drift=tuple((t, -v) for t, v in s.drift)),

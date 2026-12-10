@@ -406,6 +406,42 @@ Owner's answers: almost every recording, early and late in the spray,
   (first 0.5 s 15 -> 9 px, but late 20 -> 26-50 px).
 - Tests: 305 (5 more).
 
+## Recorded patterns shook the aim up and down (owner: "now it pulls up and down too much", "it shakes fast")
+- **Found:** the owner's Gun 1 pattern (recorded before this fix) goes
+  134% -> 11% -> 154% -> 0% -> 200% -> 0% -> 36% -> 200% -> 0% every
+  100-200 ms; F2 the same. That is a hand catching up with recoil (pull,
+  see, pull), and the recording kept it 1:1. Until PR 12 the 3 px per
+  move cap couldn't reach the 200% spikes (1214 px/s), which hid most of
+  it; now they land and the aim shakes. On the bench players recordings
+  swung 4.7x as much as the recoil they were made on.
+- **Fixed:** the pull down is smoothed over ~0.6 s (triangle, 30 bins
+  each side) after taking out overshoots, starting where you started
+  pulling (so it never pulls before you did). Sideways is unchanged
+  (real patterns do swing sideways). "Smooth out (less shaking)" in the
+  graph's menu does the same to a pattern you already have: same
+  distance up to its last point (within 1%), 0% at the start stays 0%.
+  The owner's Gun 1: swing 8.4 -> 1.2, peak 1214 -> 649 px/s.
+- **Measured** (`bench_record.py`, plus swing = how much the pull's speed
+  changes over the spray, vs the recoil's):
+
+  | | first 0.5 s | after | worst | swing down |
+  |---|---|---|---|---|
+  | before, 3 sprays | 15.2 | 16.1 | 40.1 | 4.7x |
+  | now, 3 sprays | 10.1 | 11.7 | 29.5 | 2.1x |
+  | before, 1 spray | 14.8 | 17.0 | 41.1 | 4.9x |
+  | now, 1 spray | 9.3 | 12.5 | 34.1 | 2.3x |
+
+  Smoother is also closer to the recoil here: the shaking was the hand's,
+  not the gun's. The cost: a sharp change comes out rounded (synthetic
+  kick that settles in 0.3 s: 7.6 px off instead of under 4; a step from
+  0 to full at 200 ms: 9 px).
+- Tried and dropped: forcing the pull down to rise once and then only
+  ease off (no shaking at all, 1.2x, but 21 px late error instead of 16:
+  a catch-up at the end of a spray got spread over the whole tail),
+  smoothing every spray before taking the middle (pulled before the
+  start), spreading each taken-out overshoot evenly (no change).
+- Tests: 310 (5 more).
+
 ## Ideas for next cycles (ranked)
 1. Copy a pattern from one gun or profile to another; import/export a
    pattern as text to share it.
