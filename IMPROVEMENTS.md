@@ -61,15 +61,14 @@ real mouse or keyboard.
   (The odd 5.2 ms reading in the new runs is one 15.6 ms Windows clock tick
   over 3 sleeps, i.e. noise.) The full suite (48 tests) also passes on Windows.
 
+## Cleanup: console and C# versions removed (owner's decision)
+- Removed `Program.cs`, `app.manifest`, `build_cs.bat`, `run_macro.bat`,
+  `AttackSharkMacro.spec`, the console `main()` and its timer code. `macro.py`
+  now only holds the Windows helpers `ui.py` imports. The fixes from cycles 4
+  and 5 went away with that code. 44 tests remain, all passing.
+
 ## Ideas for next cycles (ranked)
-1. Decide what the console version (`macro.py`, `run_macro.bat`,
-   `Program.cs`) is for now that the window exe is the main app. Keeping
-   three copies of the pull logic means every fix lands three times
-   (cycles 4 and 5 did). Owner's call: keep, or drop to one.
-2. ui.py: the "Armed/Standby" HUD pops up on every Caps Lock press, even when
-   typing in chat. Option: only show it if the HUD toggle is on (it is), or
-   add a separate switch. Owner's call, since it is a behavior change.
-3. Speeds above ~1000 px/s fall short when Windows wakes the thread late
-   (3 px per-move cap). Only matters if someone uses Y 20 at 10 ms; fixing it
-   means loosening the safety cap. Owner's call.
-4. Program.cs has never run on Windows and has no tests.
+1. ui.py: the "Armed/Standby" HUD pops up on every Caps Lock press, even when
+   typing in chat. Owner's call, since it is a behavior change.
+2. Speeds above ~1000 px/s fall short when Windows wakes the thread late
+   (3 px per-move cap). Fixing it means loosening the safety cap. Owner's call.
