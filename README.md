@@ -2,7 +2,7 @@
 
 **Just double-click Attack Shark Macro.exe — no Python needed.**
 
-A small Windows tool that pulls the mouse down (and optionally sideways) at a steady rate while you hold both mouse buttons. It runs in a console window and prints its current settings.
+A small Windows tool that pulls the mouse down (and optionally sideways) at a steady rate while you hold both mouse buttons. It has a window with sliders and per-game profiles, and the F-key hotkeys work while you play.
 
 ## ⚠️ Read this first: ban risk
 
@@ -10,17 +10,11 @@ This is a recoil-compensation ("anti-recoil") macro. Most online shooters forbid
 
 ## How to run
 
-**Option A, with Python (recommended):**
-1. Install Python 3 from https://www.python.org/downloads/ (tick "Add python.exe to PATH").
-2. Double-click `run_macro.bat`.
-
-The launcher looks for Python in this order: a `.venv` folder next to the script, the `py` launcher, then `python` on PATH. If none is found, it falls back to `dist\AttackSharkMacro.exe`. No paths are hard-coded, so the folder can live anywhere.
-
-**Option B, no Python:** run `dist\AttackSharkMacro.exe` directly.
+Double-click `Attack Shark Macro.exe` (or the Desktop shortcut). `run_ui.bat` does the same. If the exe is missing, it falls back to Python 3 with `ui.py`.
 
 ## Admin rights
 
-The launcher and the exe ask for Administrator rights (a UAC prompt). Windows blocks a normal program from sending input to a game that runs as admin, so without elevation the macro may do nothing. The console shows `Admin: YES` or `Admin: NO` at start. If you see `[ERROR] SendInput blocked`, close it and run it again as admin.
+The exe asks for Administrator rights (a UAC prompt). Windows blocks a normal program from sending input to a game that runs as admin, so without elevation the macro may do nothing. The window shows `Admin: yes` or `Admin: NO`. If you see `SendInput blocked`, close it and run it again as admin.
 
 ## Hotkeys
 
@@ -35,7 +29,7 @@ The launcher and the exe ask for Administrator rights (a UAC prompt). Windows bl
 | **F9 / F10** | Horizontal pull left / right (0.25 steps, -10 to 10) |
 | **F11 / F12** | Pull slower / faster (step interval +/- 10 ms, 10 to 1000 ms) |
 
-Defaults: X = -0.25, Y = 0.5, step = 100 ms (about 5 px per second down), jitter off. Each move is capped at 3 px for safety.
+Defaults: horizontal 0, vertical 0.5, step = 100 ms (about 5 px per second down), jitter off. Each move is capped at 3 px for safety.
 
 ## Window (`run_ui.bat`)
 
@@ -44,12 +38,16 @@ Defaults: X = -0.25, Y = 0.5, step = 100 ms (about 5 px per second down), jitter
 - **On top** pill: keeps the window above other windows.
 - Double-click a value to type an exact number; scroll on a slider for one fine step; **Ctrl+Z** undoes the last change (up to 40 steps).
 
-To stop it, close the window or press Ctrl+C.
+To stop it, close the window.
 
 ## Files
 
-- `macro.py`: the macro (Python, no extra packages needed)
-- `run_macro.bat`: portable launcher
-- `AttackSharkMacro.spec`: PyInstaller build file (`pyinstaller AttackSharkMacro.spec` rebuilds `dist\AttackSharkMacro.exe`)
-- `Program.cs`, `app.manifest`: C# version with the same behavior and hotkeys as `macro.py`. Double-click `build_cs.bat` to build `AttackSharkMacro-cs.exe` (about 11 KB, no Python needed, asks for admin) with the C# compiler built into Windows.
-- `old/Program.cs.broken`: the earlier unfinished C# file, kept for reference
+- `ui.py`: the window and the pull loop
+- `macro.py`: Windows helpers it uses (keys, mouse moves, limits)
+- `Attack Shark Macro.pyw`, `run_ui.bat`: start it without a console
+- `AttackSharkMacroUI.spec`: build file. `py -m PyInstaller --clean AttackSharkMacroUI.spec` makes `dist\AttackSharkMacroUI.exe`, which is copied to `Attack Shark Macro.exe`.
+- `IMPROVEMENTS.md`: log of fixes and measurements
+
+## Tests
+
+`py -m unittest discover -s tests` runs the tests (standard library only, no extra packages). They never read your keys or move the mouse, and they also run on Linux/macOS, where the Windows calls are stubbed out.
