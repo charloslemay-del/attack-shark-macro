@@ -148,7 +148,9 @@ def precise_sleep(ms: float) -> None:
     if _HIGH_RES_TIMER and ms >= 2.0:
         due = ctypes.c_longlong(-int((ms - 0.6) * 10000))
         if due.value < 0 and kernel32.SetWaitableTimer(_HIGH_RES_TIMER, ctypes.byref(due), 0, None, None, False):
-            kernel32.WaitForSingleObject(_HIGH_RES_TIMER, 100)
+            # Wait for the timer itself; a short timeout here meant spinning
+            # the CPU for the rest of any step longer than 100 ms.
+            kernel32.WaitForSingleObject(_HIGH_RES_TIMER, int(ms) + 100)
     while time.perf_counter() < target:
         pass
 

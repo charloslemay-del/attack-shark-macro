@@ -139,7 +139,7 @@ class AttackSharkMacro
         {
             long due = -(long)((ms - 0.6) * 10000);
             if (due < 0 && SetWaitableTimer(highResTimer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
-                WaitForSingleObject(highResTimer, 100);
+                WaitForSingleObject(highResTimer, (uint)ms + 100);
         }
         while (Stopwatch.GetTimestamp() < target) { }
     }
