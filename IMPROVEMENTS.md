@@ -186,7 +186,72 @@ real mouse or keyboard.
   first version of the fix stepped 0.05 ms at a time and used 3.8-4.9% CPU;
   halving brought it back to 2.2-2.6% with slightly better timing.
 
+## Recoil pattern, bug hunt (owner asked: "the curve isn't updated")
+- **Checked first:** the pull loop *did* follow the curve (the owner's
+  11.5 / 50 ms profile with "400 ms, then 40%": 57 px per quarter second,
+  then 23, exactly 40%, same total as the preview). The preview did not
+  *show* it: the curve only changed speed, so the path was the same
+  straight line, only the "px" number changed, and the "About 230 px/s"
+  text ignored the curve. From the window it looked like nothing happened.
+- **Bugs found and fixed** (each has a test that fails on the old code):
+  1. A settings.json whose "active" isn't text (say a list) crashed the
+     app at start-up (unhashable type), so the window never opened.
+  2. "false" / "no" / "0" written as text in settings.json turned jitter,
+     On top, HUD and tray **on**.
+  3. Thread race: the macro thread (hotkeys, auto switch) and the window
+     (sliders) both change settings. A profile switch landing in the middle
+     of a slider change could write one profile's values into the other.
+     Settings now holds a lock for every change; a stress test switching
+     profiles while changing values fails 3 of 3 runs without it.
+  4. A value set to out of range was visible to the macro thread for a
+     moment before it was clamped; values are now clamped before they are
+     stored.
+  5. Two profile names that are the same once cut to 16 letters: the
+     second silently replaced the first. Now the first is kept.
+  6. README said vertical pull goes 0 to 10; it goes to 20.
+  7. "Stop after" set before the "Start delay" ends means the macro never
+     pulls, with no hint why. The graph now says so in red.
+  8. Settings above ~1000 px/s (possible with sensitivity and scope
+     multipliers) fall short because of the 3 px per move cap, but the
+     preview promised the full speed. The speed note now turns red.
+- **Upgrade: recoil pattern.** The two curve sliders became a graph with
+  two tabs, *Strength* (% of the pull, 0-200) and *Sideways* (added to the
+  Horizontal slider, so the pull can drift right, then left). Up to 12
+  points per tab, joined by straight lines; drag, double-click to add or
+  type, right-click to remove or pick a preset. A green line on the graph
+  and a dot on the path show where a pull is while you hold the buttons.
+  Old two-slider curves load as the same three points; same-length previews
+  match the old engine to within 1 px over 400 random settings.
+- **Engine:** `Spray` replaces `spray_scale` / `spray_average` /
+  `spray_pixel_wait`. The pull is a straight line between breaks (pattern
+  points, delay, stop), so the distance moved between two passes is exact
+  (middle of each piece), and the next pixel's time is solved exactly
+  (a quadratic per piece) instead of 10 halvings. The macro and the
+  preview both use it. Steady pulls take a shortcut (no pattern math).
+- **Also found while testing the graph:** dragging a point redraws it,
+  and Tk stops sending a deleted item's events, so the first version's drag
+  stopped dead after one move. Moves and the release now come from the
+  whole canvas. A test drives a real Tk drag and fails on the first version.
+- **Measured** (`bench_pull.py`, Linux container, 4 cores: noisier than
+  Windows and without TIME_CRITICAL, so only good for before/after here;
+  the owner's PC numbers are above):
+
+  | | main | this branch |
+  |---|---|---|
+  | Plain pull: lateness mean / p99 | 0.91 / 3.31 ms | 0.70 / 1.76 ms |
+  | Plain pull: CPU | 2.5% | 2.2% |
+  | `--spray`, 3 runs: lateness mean | 0.81-1.15 ms | 0.71-0.93 ms |
+  | `--spray`, 3 runs: worst path error | 1.50-6.05 px | 0.94-1.29 px |
+  | `--spray`, 3 runs: CPU | 2.6-2.8% | 2.3-2.4% |
+  | `--pattern` (new), 2 runs: down / sideways error mean | - | 0.28 / 0.24 px |
+  | `--pattern`: CPU | - | 2.4% |
+
+  Timing is the same within noise, CPU is a little lower, and the busiest
+  pattern costs no more CPU than a plain pull. Tests: 203 (43 more than before).
+
 ## Ideas for next cycles (ranked)
 1. Crouch multiplier (offered, not picked yet); hip-fire mode.
-2. Speeds above ~1000 px/s fall short when Windows wakes the thread late
+2. Copy a pattern from one profile to another; import/export a pattern
+   as text to share it.
+3. Speeds above ~1000 px/s fall short when Windows wakes the thread late
    (3 px per-move cap). Fixing it means loosening the safety cap. Owner's call.
