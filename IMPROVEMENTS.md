@@ -46,9 +46,30 @@ real mouse or keyboard.
   the release test failed before (3 moves, expected 2). `Program.cs` still
   compiles (mono `mcs -langversion:5`); not run on Windows.
 
+## Cycle 5: console version burned a CPU core on slow steps (performance)
+- **Found:** `precise_sleep` waited on the timer for at most 100 ms, then
+  busy-spun the rest of the step.
+- **Did:** wait for the timer itself (timeout = step + 100 ms). Same in
+  `Program.cs`. Added `tests/bench_sleep_cpu.py`.
+- **Measured on the user's PC** (Windows, Python 3.14.7, 3 sleeps each, 2 runs):
+
+  | Step | Old CPU | New CPU | Wall time (both) |
+  |---|---|---|---|
+  | 300 ms | 62-66% of a core | ~0% | 300.0 ms |
+  | 1000 ms | 88% of a core | ~0% | 1000.0-1000.2 ms |
+
+  (The odd 5.2 ms reading in the new runs is one 15.6 ms Windows clock tick
+  over 3 sleeps, i.e. noise.) The full suite (48 tests) also passes on Windows.
+
 ## Ideas for next cycles (ranked)
-1. macro.py: `precise_sleep` waits at most 100 ms on the timer, then
-   busy-spins the rest, so step intervals above 100 ms burn a full CPU core.
-2. ui.py: Caps Lock "Armed/Standby" HUD pops up every time Caps Lock is
-   toggled, even while typing in chat. Possible UX friction (check with user).
-3. Program.cs (C# port) has no tests and has never run on Windows.
+1. Decide what the console version (`macro.py`, `run_macro.bat`,
+   `Program.cs`) is for now that the window exe is the main app. Keeping
+   three copies of the pull logic means every fix lands three times
+   (cycles 4 and 5 did). Owner's call: keep, or drop to one.
+2. ui.py: the "Armed/Standby" HUD pops up on every Caps Lock press, even when
+   typing in chat. Option: only show it if the HUD toggle is on (it is), or
+   add a separate switch. Owner's call, since it is a behavior change.
+3. Speeds above ~1000 px/s fall short when Windows wakes the thread late
+   (3 px per-move cap). Only matters if someone uses Y 20 at 10 ms; fixing it
+   means loosening the safety cap. Owner's call.
+4. Program.cs has never run on Windows and has no tests.
