@@ -442,6 +442,59 @@ Owner's answers: almost every recording, early and late in the spray,
   start), spreading each taken-out overshoot evenly (no change).
 - Tests: 310 (5 more).
 
+## Record from the screen (owner: "not based on me moving my mouse but the recoil of the game", R6, fullscreen, 120 Hz)
+- **Why:** recording from the hand copies the hand: reaction lag, catching
+  up, overshoots. The game's recoil is what the pull should undo, and it
+  is on the screen: the view kicks up and the picture slides down.
+- **How:** `screen.py`. Desktop Duplication (ctypes, no packages) copies
+  six 160x120 patches around the middle of the screen every frame; each
+  becomes a row sum and a column sum (1 ms a frame on the owner's PC).
+  Each patch's picture is followed by matching those sums (edges, blurred
+  a little, slow changes taken out, so a flash or smoke drifting by
+  doesn't count; searched near where it should be, to a fraction of a
+  pixel). Calibration: with you holding still, the macro sends 40 counts
+  down, up, right, left (ramps over 100 ms, then 300 ms still) and fits
+  a 2x2 counts-to-pixels matrix per patch (each patch slides a bit
+  differently, and sideways moves slide the corners up or down a bit),
+  then the input lag (the delay that lines the picture up with the counts
+  sent best, 1 ms steps, done twice). The spray's camera path (middle of
+  the patches, in counts), shifted earlier by the lag, minus your own
+  mouse moves, becomes the samples `pattern_from_takes` already uses,
+  smoothed less (3 bins each side instead of 30: no hand to catch up).
+- **Found on the owner's PC:** frames were all black. With HDR / advanced
+  colour on, the duplication says 16 bit float but sends 8 bit BGRA, and
+  a copy between formats silently does nothing. The copy target now takes
+  the frame's own format. Then: 92 fps, a window scrolled 112 x 336 px was
+  followed to 110 x 333, 4 ms a frame to follow.
+- **Measured** (simulated: 6 patches of a made-up wall, 2.2 s spray at
+  800 rpm with per-shot kicks, 1240 counts up, 35 ms lag, 120 fps):
+
+  | case | counts per px found | lag found | total off | worst off |
+  |---|---|---|---|---|
+  | detailed wall | 3.08 (3.5 middle, less at the sides) | 35 ms | 2 of 1240 | 6 counts |
+  | bricks (repeating) | 3.08 | 35 ms | 7 | 8 |
+  | low contrast | 3.09 | 35 ms | 4 | 5 |
+  | 60 fps | 3.09 | 34 ms | 7 | 7 |
+  | 2.5x scope (0.8 counts per px) | 0.71 | 35 ms | 2 | 2 |
+  | heavy flash + smoke + noise | 3.08 | 35 ms | 9 | 10 |
+  | 2.5x scope at 60 fps | | | 214 | 214: jumps too far between frames |
+
+  Made into a pattern, the pull is within 25 counts of the per-shot kicks
+  at worst (a smooth pull can't do a 40 count kick in 25 ms; about half a
+  kick is the floor) and 8-12 on average; smoothing 0-3 bins is best (30
+  would be 31-38 worst).
+- Tried and dropped: searching the whole patch when the nearby search is
+  unsure (a repeating pattern then matched the wrong brick: 29 counts
+  sideways off on bricks, hundreds on a low-contrast wall); edges without
+  blurring (scores fell to 0.5 during kicks: the game drawing detail a bit
+  differently at part-pixel moves), counting the lag as fixed while
+  fitting (5% off when the hand drifted during calibration).
+- Not done: reading the game's memory or hooking it (that is a cheat,
+  and anti-cheat looks for exactly that). The screen is all it uses.
+- Tests: 330 (20 more: following the picture, calibration incl. black and
+  frozen screens, the recoil's samples, the macro's steps with a fake
+  screen whose camera turns with every move sent, the switch).
+
 ## Ideas for next cycles (ranked)
 1. Copy a pattern from one gun or profile to another; import/export a
    pattern as text to share it.

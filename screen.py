@@ -22,6 +22,7 @@ Three parts:
   move (input lag), with no need to know your sensitivity or FOV.
 """
 
+import bisect
 import collections
 import math
 import operator
@@ -248,14 +249,21 @@ def calibration_moves(counts=CAL_COUNTS):
     return moves, t
 
 
-def _counts_at(moves, t):
-    """Where `moves` [(t, dx, dy)] took the mouse by time t."""
-    x = y = 0.0
-    for tm, dx, dy in moves:
-        if tm < t:
-            x += dx
-            y += dy
-    return x, y
+class _Counts:
+    """Where moves [(t, dx, dy)] took the mouse by any time."""
+
+    def __init__(self, moves):
+        moves = sorted(moves)
+        self.times = [p[0] for p in moves]
+        self.x, self.y = [0.0], [0.0]
+        for _t, dx, dy in moves:
+            self.x.append(self.x[-1] + dx)
+            self.y.append(self.y[-1] + dy)
+
+    def at(self, t):
+        """(x, y) counts of the moves before t."""
+        i = bisect.bisect_left(self.times, t)
+        return self.x[i], self.y[i]
 
 
 def _solve2(a, b):
@@ -302,7 +310,7 @@ def _fit(times, pos, breaks, both, windows, lag):
     n = len(pos[0])
     counts = []
     for a, b in windows:
-        here = [_counts_at(both, t - lag) for t in times if a <= t < b]
+        here = [both.at(t - lag) for t in times if a <= t < b]
         counts.append((sum(c[0] for c in here) / len(here), sum(c[1] for c in here) / len(here))
                       if here else None)
     to_counts, ppc, used = [None] * n, [], []
@@ -356,7 +364,7 @@ def _lag(frames, t0, both, cal, pos, breaks):
         for f, v in zip(frames, view):
             if v is None or f[0] < t0:
                 continue
-            c = _counts_at(both, f[0] - lag_s)
+            c = both.at(f[0] - lag_s)
             err += (v[0] - c[0]) ** 2 + (v[1] - c[1]) ** 2
         if best is None or err < best:
             best, lag = err, lag_s
@@ -381,7 +389,7 @@ def calibrate(frames, t0, moves, user=()):
     for _ in CAL_DIRS:
         edges.append(edges[-1] + CAL_RAMP_S + CAL_REST_S)
     windows = [(e - CAL_MEASURE_S, e) for e in edges]
-    both = sorted(list(moves) + list(user))
+    both = _Counts(list(moves) + list(user))
     # The input lag isn't known yet: a guess, then again with the lag found
     # (it matters when your hand moved meanwhile).
     lag, cal = MAX_LAG_S / 4, None
@@ -450,8 +458,6 @@ def recoil_samples(frames, cal, t_press, t_release, user=()):
     pts = [(f[0] - cal.lag, v) for f, v in zip(frames, view) if v is not None]
     if len(pts) < 2:
         return []
-    user = sorted(user)
-
     def at(t):  # camera at input time t, between frames
         if t <= pts[0][0]:
             return pts[0][1]
@@ -462,11 +468,12 @@ def recoil_samples(frames, cal, t_press, t_release, user=()):
         return pts[-1][1]
 
     start = at(t_press)
+    hand = _Counts([u for u in user if u[0] >= t_press])
     out, last = [], (0.0, 0.0)
     for t, v in pts:
         if not (t_press < t <= t_release):
             continue
-        ux, uy = _counts_at([u for u in user if u[0] >= t_press], t)
+        ux, uy = hand.at(t)
         rx, ry = v[0] - start[0] - ux, v[1] - start[1] - uy  # what the recoil did
         out.append(((t - t_press) * 1000.0, -(rx - last[0]), -(ry - last[1])))
         last = (rx, ry)

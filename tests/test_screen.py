@@ -426,6 +426,7 @@ class ScreenLoopTest(unittest.TestCase):
         clock.at(0.05, lambda: inp.held.add(m.VK_RBUTTON))
         worker._loop()
         self.assertIn("Borderless", worker.record_note[1])
+        self.assertIn("Borderless", s.notice[1])
         self.assertEqual(worker.record, "aim")
         self.assertEqual(inp.total(), (0, 0))
 

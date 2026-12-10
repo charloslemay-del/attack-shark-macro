@@ -1694,11 +1694,13 @@ class MacroWorker(threading.Thread):
             self.record = "aim"
             self.still_since = time.perf_counter()
             m.beep(*BEEP_FAIL)
-            hint = ""
             if why in (screen.WHY_NO_FRAMES, screen.WHY_BLACK):
-                hint = ". Set the game to Borderless while recording"
-            self._record_said(f"Calibration failed: {why}{hint}. Hold still to try again",
-                              f"Calibration failed: {why}{hint}")
+                self._record_said(f"Calibration failed: {why}. Set the game to Borderless "
+                                  f"while recording, then hold still to try again",
+                                  "Can't see the game: set it to Borderless")
+            else:
+                self._record_said(f"Calibration failed: {why}. Hold still to try again",
+                                  f"Calibration failed: {why}")
             return
         self.cal = cal
         self.record = "armed"
@@ -2204,12 +2206,12 @@ class Hud:
 
 # Presets in the pattern graph's right-click menu: (label, points).
 PATTERN_HINT = "Drag \u00b7 double-click adds \u00b7 right-click for more"
-REC_SOURCE_NAMES = {"mouse": "hand", "screen": "screen"}
+REC_SOURCE_LABELS = {"mouse": "Record from your hand (you pull against the recoil)",
+                     "screen": "Record from the screen (the game's own recoil)"}
 REC_SOURCE_HINTS = {
-    "mouse": "Record from your hand: spray and pull against the recoil, the mouse's "
-             "movement becomes the pattern",
-    "screen": "Record from the screen: the game's own recoil. Aim at a wall, hold still while "
-              "the macro measures, then spray without touching the mouse",
+    "mouse": "Record from your hand: spray and pull against the recoil",
+    "screen": "From the screen: aim at a wall, hold still, then spray without touching "
+              "the mouse",
 }
 
 CURVE_PRESETS = (
@@ -2613,22 +2615,18 @@ class App:
         c.create_text(self.preview_box[0] + 8, gy1 + 5, text="Path", anchor="nw", fill=MUTED,
                       font=(FONT, 7, "bold"))
         self.pattern_hint = c.create_text(x1 + 20, gy2 + 14, anchor="w", fill=MUTED,
-                                          font=(FONT, 8), text=PATTERN_HINT, width=x2 - x1 - 200)
+                                          font=(FONT, 8), text=PATTERN_HINT, width=x2 - x1 - 124)
         self.hint_until = 0.0
         # Record: spray once countering the recoil by hand; the pattern is
         # made from how you moved the mouse.
-        self.rec_bg = round_rect(c, x2 - 20 - 76, gy2 + 3, x2 - 20, gy2 + 25, 11, fill=CARD,
+        # Right-click: record from your hand or from the screen.
+        self.rec_bg = round_rect(c, x2 - 20 - 88, gy2 + 3, x2 - 20, gy2 + 25, 11, fill=CARD,
                                  outline=RED, tags="rec")
-        self.rec_txt = c.create_text(x2 - 20 - 38, gy2 + 14, text="", fill=RED,
+        self.rec_txt = c.create_text(x2 - 20 - 44, gy2 + 14, text="", fill=RED,
                                      font=(FONT, 8, "bold"), tags="rec")
         self._clickable("rec", self._on_record)
+        c.tag_bind("rec", "<Button-3>", self._record_menu)
         self.rec_shown = "?"  # drawn on the first tick
-        # Where a recording comes from: your hand on the mouse, or the
-        # game's own recoil seen on the screen. Click to switch.
-        self.src_txt = c.create_text(x2 - 20 - 84, gy2 + 14, anchor="e", text="", fill=ACCENT,
-                                     font=(FONT, 8, "underline"), tags="recsrc")
-        self._clickable("recsrc", self._toggle_rec_source)
-        self.src_shown = None
         self.seen_record = 0
         spray = [
             ("Start delay", DELAY_MIN, DELAY_MAX, DELAY_STEP, self._on_delay),
@@ -2819,14 +2817,24 @@ class App:
     def _on_record(self):
         self.worker.record_request = True
 
-    def _toggle_rec_source(self):
+    def _record_menu(self, e):
+        """Right-click on Record: where recordings come from."""
+        menu = tk.Menu(self.root, tearoff=0)
+        self.rec_source_var = tk.StringVar(value=self.s.rec_source)
+        state = "normal" if self.worker.record is None else "disabled"
+        for src in REC_SOURCES:
+            menu.add_radiobutton(label=REC_SOURCE_LABELS[src], value=src, state=state,
+                                 variable=self.rec_source_var,
+                                 command=lambda src=src: self._set_rec_source(src))
+        menu.tk_popup(e.x_root, e.y_root)
+
+    def _set_rec_source(self, src):
         s = self.s
-        if self.worker.record is not None:
-            return  # not in the middle of a recording
-        s.set_rec_source("mouse" if s.rec_source == "screen" else "screen")
-        text = REC_SOURCE_HINTS[s.rec_source]
-        self.c.itemconfig(self.pattern_hint, text=text, fill=TEXT)
-        self.hint_until = time.monotonic() + 10.0
+        if self.worker.record is None:  # not in the middle of a recording
+            s.set_rec_source(src)
+            self.c.itemconfig(self.pattern_hint, text=REC_SOURCE_HINTS[s.rec_source], fill=TEXT)
+            self.hint_until = time.monotonic() + 10.0
+        self._refresh_settings()
 
     def _ask(self, title, prompt, initial=""):
         return simpledialog.askstring(title, prompt, initialvalue=initial, parent=self.root)
@@ -2834,18 +2842,16 @@ class App:
     def _show_record(self):
         """The Record button, and its messages in place of the graph hint."""
         c, w = self.c, self.worker
-        if self.s.rec_source != self.src_shown:
-            self.src_shown = self.s.rec_source
-            c.itemconfig(self.src_txt, text="from: " + REC_SOURCE_NAMES[self.src_shown])
         state = w.record
         if state == "armed" and w.rec_takes:
             state = "finish"
-        if state != self.rec_shown:
-            self.rec_shown = state
+        if (state, self.s.rec_source) != self.rec_shown:
+            self.rec_shown = (state, self.s.rec_source)
+            idle = "\u25cf Rec screen" if self.s.rec_source == "screen" else "\u25cf Record"
             text = {"armed": "\u25cf Fire now", "recording": "\u25cf Recording",
                     "settling": "\u25cf Recording", "aim": "\u25cf Hold still",
                     "calibrating": "\u25cf Measuring",
-                    "finish": "\u2713 Finish"}.get(state, "\u25cf Record")
+                    "finish": "\u2713 Finish"}.get(state, idle)
             c.itemconfig(self.rec_bg, fill=CARD if state is None else RED)
             c.itemconfig(self.rec_txt, text=text, fill=RED if state is None else "white")
         n, text = w.record_note
@@ -3226,6 +3232,20 @@ class App:
         tk.Button(left, text="Reset hotkeys", command=s.reset_keys).grid(
             row=self.settings_row, column=0, sticky="w", pady=(10, 0))
 
+        row = self.settings_row + 1
+        title(left, row, "Recording", 14)
+        note(left, row + 1, "Where Record gets the pattern from (also on a right-click\n"
+                            "on Record). From the screen: aim at a wall, hold still while\n"
+                            "the macro moves your aim a bit to measure, then spray\n"
+                            "without touching the mouse. Records the main screen.")
+        self.rec_source_box = tk.StringVar(value=s.rec_source)
+        for i, src in enumerate(REC_SOURCES):
+            tk.Radiobutton(left, text=REC_SOURCE_LABELS[src], value=src,
+                           variable=self.rec_source_box, bg=CARD, activebackground=CARD,
+                           font=(FONT, 9),
+                           command=lambda src=src: self._set_rec_source(src)).grid(
+                row=row + 2 + i, column=0, columnspan=2, sticky="w")
+
         self.mult_boxes = []
 
         def mult_row(f, row, text, get, put):
@@ -3396,6 +3416,7 @@ class App:
             self.crouch_button.config(text="Press a key\u2026", fg=ACCENT)
         else:
             self.crouch_button.config(text=key_name(self.s.crouch_key), fg=TEXT)
+        self.rec_source_box.set(self.s.rec_source)
 
     # --- settings -> UI (also picks up hotkey changes)
     def _tick(self):
