@@ -190,5 +190,75 @@ class AimSettingsTest(unittest.TestCase):
         self.assertEqual(len(set(s.keys.values())), len(s.keys))
 
 
+class SprayPrecisionTest(unittest.TestCase):
+    """Every pixel on time through the whole spray, also where it starts,
+    ramps and stops between two passes of the loop."""
+
+    def test_average_is_exact_across_corners(self):
+        # Half of 0..10 ms is start delay: average 0.5.
+        self.assertAlmostEqual(ui.spray_average(0, 10, 5, 0, 100, 0), 0.5)
+        # Stop at 8 ms: 3 of the 5 ms pull.
+        self.assertAlmostEqual(ui.spray_average(5, 10, 0, 0, 100, 8), 0.6)
+        # Whole ramp from 1 to 0.5: average 0.75.
+        self.assertAlmostEqual(ui.spray_average(100, 100 + ui.RAMP_MS, 0, 100, 50, 0), 0.75)
+        self.assertEqual(ui.spray_average(7, 7, 5, 0, 100, 0), 1.0)
+
+    def test_next_change(self):
+        sp = (60, 150, 60, 350)
+        self.assertEqual(ui.next_spray_change(0, *sp), 60)
+        self.assertEqual(ui.next_spray_change(100, *sp), 50)
+        self.assertEqual(ui.next_spray_change(200, *sp), 0.0)  # ramping
+        self.assertEqual(ui.next_spray_change(300, *sp), 50)
+        self.assertEqual(ui.next_spray_change(400, *sp), float("inf"))
+        self.assertEqual(ui.next_spray_change(10, 0, 0, 100, 0), float("inf"))
+
+    def run_spray(self, overhead=0.0):
+        import bisect
+        import bench_pull as b
+        s = ui.Settings()
+        s.set(pull_y=b.PULL_Y, step_ms=b.STEP_MS, **b.SPRAY)
+        s.set_sens(b.SPRAY_SENS)
+        worker, clock, inp = patch(self, s, b.HOLD_S, overhead)
+        inp.hold_buttons()
+        worker._loop()
+        ideal = b.ideal_path(b.SPRAY)
+        late, pos = [], 0
+        for t, (dx, dy) in zip(inp.times, inp.moves):
+            for _ in range(dy):
+                pos += 1
+                due = bisect.bisect_left(ideal, pos - 0.5) / 100.0
+                late.append((t - 1000.0) * 1000.0 - due)
+        return inp, late, ideal
+
+    def test_every_pixel_on_time(self):
+        inp, late, ideal = self.run_spray()
+        self.assertEqual(max(abs(dy) for _, dy in inp.moves), 1)  # no jumps
+        self.assertLess(max(late), 0.2)
+        self.assertGreater(min(late), 0.0)
+        self.assertAlmostEqual(len(late), ideal[-400], delta=1)
+
+    def test_first_pixel_after_the_delay_with_a_limit_set(self):
+        # Used to wake 5 ms at a time during the delay when a limit was set,
+        # so the first pixels came 3.5 ms late and two at once.
+        inp, late, _ = self.run_spray()
+        self.assertLess(late[0], 0.2)
+        self.assertEqual(inp.moves[0], (0, 1))
+
+    def test_on_time_with_late_os_wakeups(self):
+        _, late, _ = self.run_spray(overhead=0.0003)
+        self.assertLess(max(late), 0.5)
+
+    def test_no_jitter_outside_the_spray(self):
+        s = ui.Settings()
+        s.set(pull_y=0, pull_x=0, step_ms=10, jitter=True, delay_ms=200, limit_ms=800)
+        worker, clock, inp = patch(self, s, 1.0)
+        inp.hold_buttons()
+        worker._loop()
+        times = [(t - 1000.0) for t, (dx, _) in zip(inp.times, inp.moves) if dx]
+        self.assertTrue(times)  # it does wiggle inside the spray
+        for t in times:
+            self.assertTrue(0.2 <= t <= 0.801, t)
+
+
 if __name__ == "__main__":
     unittest.main()
