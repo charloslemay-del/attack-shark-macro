@@ -79,6 +79,7 @@ class Settings:
         self.hud = True          # show hotkey changes on screen while playing
         self.active = "Default"
         self.profiles = {}
+        self.links = {}          # profile name -> game exe ("game.exe"), for auto switch
         self._defaults()
         self.profiles[self.active] = self._snapshot()
         self.dirty = False
@@ -183,6 +184,8 @@ class Settings:
         if not new or new in self.profiles or old not in self.profiles:
             return False
         self.profiles = {(new if k == old else k): v for k, v in self.profiles.items()}
+        if old in self.links:
+            self.links[new] = self.links.pop(old)
         if self.active == old:
             self.active = new
         self.bump()
@@ -192,10 +195,42 @@ class Settings:
         if name not in self.profiles or len(self.profiles) <= 1:
             return False
         del self.profiles[name]
+        self.links.pop(name, None)
         if self.active == name:
             self.use(self.names()[0])
         self.bump()
         return True
+
+    # --- auto switch: a profile can be linked to a game's exe
+    @staticmethod
+    def _exe_name(exe):
+        exe = str(exe).strip().strip('"').replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        if exe and not exe.endswith(".exe"):
+            exe += ".exe"
+        return exe[:64]
+
+    def link(self, name, exe):
+        """Link profile `name` to a game. A game links to one profile only."""
+        exe = self._exe_name(exe)
+        if name not in self.profiles or exe in ("", ".exe"):
+            return False
+        self.links = {k: v for k, v in self.links.items() if v != exe}
+        self.links[name] = exe
+        self.bump()
+        return True
+
+    def unlink(self, name):
+        if self.links.pop(name, None) is None:
+            return False
+        self.bump()
+        return True
+
+    def profile_for_exe(self, exe):
+        exe = self._exe_name(exe) if exe else ""
+        for name, linked in self.links.items():
+            if linked == exe and name in self.profiles:
+                return name
+        return None
 
     # --- file
     @staticmethod
@@ -249,6 +284,12 @@ class Settings:
         if profiles:
             self.profiles = dict(list(profiles.items())[:MAX_PROFILES])
         self.on_top, self.hud = on_top, hud
+        self.links = {}
+        links = data.get("links") if isinstance(data, dict) else None
+        if isinstance(links, dict):
+            for name, exe in links.items():
+                if name in self.profiles and isinstance(exe, str):
+                    self.link(name, exe)
         self.use(active if active in self.profiles else self.names()[0])
         self.dirty = False
         self.history = []
@@ -269,7 +310,7 @@ class Settings:
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"active": self.active, "on_top": self.on_top, "hud": self.hud,
-                           "profiles": self.profiles}, f, indent=2)
+                           "profiles": self.profiles, "links": self.links}, f, indent=2)
             os.replace(tmp, SETTINGS_PATH)
         except OSError:
             pass
@@ -290,6 +331,25 @@ class MacroWorker(threading.Thread):
         self.caps = m.is_capslock_on()
         self.pulling = False
         self.error = ""
+        self.last_exe = None   # program in front at the last auto-switch check
+        self.next_exe_check = 0.0
+
+    def _auto_switch(self, now):
+        """Twice a second: if you switched to a game linked to a profile, use
+        that profile. Only when the program in front changes, so F4 still
+        works inside the game."""
+        if now < self.next_exe_check:
+            return
+        self.next_exe_check = now + 0.5
+        exe = m.foreground_exe()
+        if exe == self.last_exe:
+            return
+        self.last_exe = exe
+        s = self.s
+        name = s.profile_for_exe(exe) if s.links else None
+        if name and name != s.active:
+            s.use(name)
+            s.say(f"Profile: {name} (auto)")
 
     def _hotkey(self, vk):
         s = self.s
@@ -349,6 +409,8 @@ class MacroWorker(threading.Thread):
                 if now and not down[vk]:
                     self._hotkey(vk)
                 down[vk] = now
+
+            self._auto_switch(time.perf_counter())
 
             # No on-screen popup for Caps Lock: it fired on every press,
             # even while typing in chat. The window shows Armed/Standby.
@@ -783,7 +845,7 @@ class App:
             for n in names:
                 label = n if len(n) <= limit else n[:limit - 1] + "\u2026"
                 t = c.create_text(0, 0, text=label, font=(FONT, 9, "bold"), tags="chip")
-                w = c.bbox(t)[2] - c.bbox(t)[0] + 26
+                w = c.bbox(t)[2] - c.bbox(t)[0] + 26 + (10 if n in s.links else 0)
                 c.delete(t)
                 items.append((n, label, x, w))
                 x += w + 8
@@ -794,7 +856,12 @@ class App:
             on = n == s.active
             round_rect(c, x, y, x + w, y + 28, 14, fill=ACCENT if on else "#f1f2f8",
                        outline="", tags=("chip", tag))
-            c.create_text(x + w / 2, y + 14, text=label, fill="white" if on else TEXT,
+            tx = x + w / 2
+            if n in s.links:  # green dot = switches by itself when its game is in front
+                tx += 5
+                c.create_oval(x + 11, y + 11, x + 17, y + 17, fill=GREEN, outline="",
+                              tags=("chip", tag))
+            c.create_text(tx, y + 14, text=label, fill="white" if on else TEXT,
                           font=(FONT, 9, "bold"), tags=("chip", tag))
             self._clickable(tag, lambda n=n: self.s.use(n))
             c.tag_bind(tag, "<Button-3>", lambda e, n=n: self._chip_menu(e, n))
@@ -820,7 +887,57 @@ class App:
         menu.add_command(label="Rename", command=lambda: self._rename(name))
         menu.add_command(label="Delete", command=lambda: self.s.delete(name),
                          state="normal" if len(self.s.profiles) > 1 else "disabled")
+        menu.add_separator()
+        linked = self.s.links.get(name)
+        if linked:
+            menu.add_command(label=f"Linked to {linked}", state="disabled")
+            menu.add_command(label="Change game\u2026", command=lambda: self._link_dialog(name))
+            menu.add_command(label="Unlink game", command=lambda: self.s.unlink(name))
+        else:
+            menu.add_command(label="Link to a game\u2026", command=lambda: self._link_dialog(name))
         menu.tk_popup(e.x_root, e.y_root)
+
+    def _link_dialog(self, name):
+        """Pick the game this profile switches to on its own."""
+        own = os.path.basename(sys.executable).lower()
+        exes = [e for e in m.open_window_exes()
+                if e != own and e not in ("explorer.exe", "python.exe", "pythonw.exe")]
+        d = tk.Toplevel(self.root)
+        d.title(f"Link {name} to a game")
+        d.configure(bg=CARD, padx=16, pady=12)
+        d.resizable(False, False)
+        d.transient(self.root)
+        if self.s.on_top:
+            d.attributes("-topmost", True)
+        tk.Label(d, text=f"When this game is in front, switch to \u201c{name}\u201d.\n"
+                         "Start the game first, then pick it below, or type its .exe name.",
+                 bg=CARD, fg=TEXT, font=(FONT, 9), justify="left").pack(anchor="w")
+        lb = tk.Listbox(d, height=min(10, max(4, len(exes))), width=40, font=(FONT, 10),
+                        activestyle="none", exportselection=False)
+        for e in exes:
+            lb.insert("end", e)
+        lb.pack(fill="x", pady=8)
+        var = tk.StringVar(value=self.s.links.get(name, ""))
+        entry = tk.Entry(d, textvariable=var, font=(FONT, 10))
+        entry.pack(fill="x")
+        lb.bind("<<ListboxSelect>>",
+                lambda e: lb.curselection() and var.set(lb.get(lb.curselection()[0])))
+
+        def ok(_e=None):
+            if self.s.link(name, var.get()):
+                d.destroy()
+            else:
+                entry.focus_set()
+
+        row = tk.Frame(d, bg=CARD)
+        row.pack(fill="x", pady=(10, 0))
+        tk.Button(row, text="Cancel", command=d.destroy, width=9).pack(side="right")
+        tk.Button(row, text="Link", command=ok, width=9).pack(side="right", padx=6)
+        lb.bind("<Double-Button-1>", ok)
+        d.bind("<Return>", ok)
+        d.bind("<Escape>", lambda e: d.destroy())
+        entry.focus_set()
+        return d
 
     def _rename(self, name):
         new = self._ask("Rename profile", "New name:", name)
@@ -885,7 +1002,7 @@ class App:
                                          f"{_lr_rate(s.pull_x * per_s)}")
             self.jitter.set(s.jitter)
             self.enable.set(s.enabled)
-            key = (tuple(s.names()), s.active)
+            key = (tuple(s.names()), s.active, tuple(sorted(s.links.items())))
             if key != self.chip_key:
                 self.chip_key = key
                 self._draw_chips()

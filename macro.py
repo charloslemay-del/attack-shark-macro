@@ -112,3 +112,73 @@ def move_rel(dx: int, dy: int) -> None:
     ctypes.set_last_error(0)
     if user32.SendInput(1, _SINGLE_INPUT, _INPUT_SIZE) == 0:
         raise PermissionError(f"SendInput blocked (Windows error {ctypes.get_last_error()})")
+
+
+def is_toggled(vk: int) -> bool:
+    """On/off state of a lock key (Caps Lock, Num Lock, Scroll Lock)."""
+    return bool(user32.GetKeyState(vk) & 0x0001)
+
+
+# ------------------------------------------------ which program is in front
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindow.restype = wintypes.HWND
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+_ENUM_PROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+
+def window_exe(hwnd) -> str:
+    """File name (e.g. 'game.exe', lower case) of the program that owns a
+    window, or '' if Windows won't say."""
+    if not hwnd:
+        return ""
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return ""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return ""
+        return buf.value.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def foreground_exe() -> str:
+    """Program of the window you are using right now ('' if unknown)."""
+    return window_exe(user32.GetForegroundWindow())
+
+
+def open_window_exes() -> list:
+    """Programs that have a visible, titled main window, sorted, no repeats."""
+    found = set()
+    GW_OWNER = 4
+
+    def visit(hwnd, _lparam):
+        if (user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0
+                and not user32.GetWindow(hwnd, GW_OWNER)):
+            name = window_exe(hwnd)
+            if name:
+                found.add(name)
+        return True
+
+    user32.EnumWindows(_ENUM_PROC(visit), 0)
+    return sorted(found)

@@ -45,12 +45,16 @@ class FakeInput:
         self.caps = True
         self.moves = []
         self.blocked = False
+        self.front = ""  # exe of the window in front
 
     def is_pressed(self, vk):
         return vk in self.held
 
     def is_capslock_on(self):
         return self.caps
+
+    def foreground_exe(self):
+        return self.front
 
     def move_rel(self, dx, dy):
         if self.blocked:
@@ -70,14 +74,15 @@ class FakeInput:
 def patch(testcase, settings, seconds, overhead=0.0):
     """Wire a MacroWorker to fakes. Returns (worker, clock, inputs)."""
     inp = FakeInput()
-    saved = (ui.time, m.is_pressed, m.is_capslock_on, m.move_rel)
+    saved = (ui.time, m.is_pressed, m.is_capslock_on, m.move_rel, m.foreground_exe)
     m.is_pressed, m.is_capslock_on, m.move_rel = inp.is_pressed, inp.is_capslock_on, inp.move_rel
+    m.foreground_exe = inp.foreground_exe
     worker = ui.MacroWorker(settings)
     clock = FakeTime(worker, seconds, overhead)
     ui.time = clock
 
     def restore():
-        ui.time, m.is_pressed, m.is_capslock_on, m.move_rel = saved
+        ui.time, m.is_pressed, m.is_capslock_on, m.move_rel, m.foreground_exe = saved
 
     testcase.addCleanup(restore)
     return worker, clock, inp

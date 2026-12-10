@@ -43,3 +43,4 @@ class _Loader:
 if sys.platform != "win32" and not hasattr(ctypes, "WinDLL"):
     ctypes.WinDLL = _Dll
     ctypes.windll = _Loader()
+    ctypes.WINFUNCTYPE = ctypes.CFUNCTYPE
