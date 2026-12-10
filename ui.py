@@ -350,10 +350,9 @@ class MacroWorker(threading.Thread):
                     self._hotkey(vk)
                 down[vk] = now
 
-            caps = m.is_capslock_on()
-            if caps != self.caps and self.s.enabled:
-                self.s.say("Armed" if caps else "Standby")
-            self.caps = caps
+            # No on-screen popup for Caps Lock: it fired on every press,
+            # even while typing in chat. The window shows Armed/Standby.
+            self.caps = m.is_capslock_on()
             active = (
                 self.s.enabled
                 and self.caps

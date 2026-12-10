@@ -67,8 +67,11 @@ real mouse or keyboard.
   now only holds the Windows helpers `ui.py` imports. The fixes from cycles 4
   and 5 went away with that code. 44 tests remain, all passing.
 
+## Caps Lock popup removed (owner asked)
+- The HUD showed "Armed"/"Standby" on every Caps Lock press, even while
+  typing in chat. Removed; the window still shows the state and the HUD still
+  shows hotkey changes. New test (fails on the old code).
+
 ## Ideas for next cycles (ranked)
-1. ui.py: the "Armed/Standby" HUD pops up on every Caps Lock press, even when
-   typing in chat. Owner's call, since it is a behavior change.
-2. Speeds above ~1000 px/s fall short when Windows wakes the thread late
+1. Speeds above ~1000 px/s fall short when Windows wakes the thread late
    (3 px per-move cap). Fixing it means loosening the safety cap. Owner's call.

@@ -171,6 +171,20 @@ class HotkeyTest(unittest.TestCase):
         self.assertEqual(s.pull_y, 2.25)
 
 
+class CapsLockTest(unittest.TestCase):
+    def test_caps_lock_shows_no_popup_but_updates_status(self):
+        s = settings()
+        worker, clock, inp = patch(self, s, 0.5)
+        inp.caps = False
+        worker.caps = False
+        clock.at(0.1, lambda: setattr(inp, "caps", True))
+        clock.at(0.2, lambda: setattr(inp, "caps", False))
+        clock.at(0.3, lambda: setattr(inp, "caps", True))
+        worker._loop()
+        self.assertEqual(s.notice, (0, ""))
+        self.assertTrue(worker.caps)
+
+
 class ErrorTest(unittest.TestCase):
     def test_blocked_input_is_reported_then_cleared(self):
         worker, clock, inp = patch(self, settings(pull_y=10, step_ms=10), 1.0)
