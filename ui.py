@@ -1,0 +1,978 @@
+"""Attack Shark Macro - desktop window.
+
+A small window on top of macro.py: shows whether the macro is armed,
+lets you set pull strength, speed and jitter with sliders, and keeps the
+F4-F12 hotkeys working. Settings live in per-game profiles and are saved
+to settings.json next to this file (or next to the exe) automatically.
+Hotkey changes are shown briefly on screen (HUD); Ctrl+Z undoes changes.
+
+Only uses the Python standard library (tkinter), so PyInstaller builds it
+without extra packages.
+"""
+
+import json
+import os
+import random
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import simpledialog
+
+import macro as m
+
+# ---------------------------------------------------------------- settings
+
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(sys.executable)
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
+
+Y_MIN, Y_MAX = 0.0, 20.0
+X_MIN, X_MAX = -10.0, 10.0
+PULL_STEP = 0.25
+MS_STEP = 10.0
+VK_F4 = 0x73
+VK_MENU = 0x12  # Alt
+VK_SHIFT = 0x10
+
+
+def _clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def _lr(v):
+    """Horizontal value as L 1.25 / R 1.25 / 0."""
+    if abs(v) < 0.005:
+        return "0"
+    return f"{'L' if v < 0 else 'R'} {abs(v):.2f}"
+
+
+def _lr_rate(v):
+    if abs(v) < 0.05:
+        return "no sideways movement"
+    return f"{abs(v):.1f} px/s {'left' if v < 0 else 'right'}"
+
+
+FIELDS = ("pull_x", "pull_y", "step_ms", "jitter")
+MAX_PROFILES = 5
+
+
+class Settings:
+    """Shared between the UI thread and the macro thread.
+
+    Plain attribute reads/writes are atomic under the GIL, which is all
+    this needs; `version` goes up on every change so the UI knows when a
+    hotkey changed something and it should redraw.
+
+    Settings live in named profiles (one per game, say). Every change goes
+    into the active profile and is saved to settings.json shortly after.
+    """
+
+    def __init__(self):
+        self.version = 0
+        self.enabled = True
+        self.on_top = False
+        self.hud = True          # show hotkey changes on screen while playing
+        self.active = "Default"
+        self.profiles = {}
+        self._defaults()
+        self.profiles[self.active] = self._snapshot()
+        self.dirty = False
+        # Undo: a checkpoint is taken once changes settle (see App._tick).
+        self.history = []
+        self.committed = self._state()
+        # Last hotkey change, for the on-screen display: (counter, text).
+        self.notice = (0, "")
+
+    def _state(self):
+        return (self.active, self._snapshot())
+
+    def say(self, text):
+        self.notice = (self.notice[0] + 1, text)
+
+    # --- values
+    def _defaults(self):
+        self.pull_x = 0.0  # 0 = no sideways movement at all
+        self.pull_y = m.DEFAULT_PULL_Y
+        self.step_ms = m.DEFAULT_STEP_MS
+        self.jitter = False
+
+    def _snapshot(self):
+        return {k: getattr(self, k) for k in FIELDS}
+
+    def _apply(self, data):
+        self.pull_x = float(data.get("pull_x", self.pull_x))
+        if "sway" in data:  # made with the old swing version: start centred
+            self.pull_x = 0.0
+        self.pull_y = float(data.get("pull_y", self.pull_y))
+        self.step_ms = float(data.get("step_ms", self.step_ms))
+        self.jitter = bool(data.get("jitter", self.jitter))
+        self._clamp_all()
+
+    def _clamp_all(self):
+        self.pull_y = round(_clamp(self.pull_y, Y_MIN, Y_MAX), 2)
+        self.pull_x = round(_clamp(self.pull_x, X_MIN, X_MAX), 2)
+        self.step_ms = round(_clamp(self.step_ms, m.MIN_STEP_MS, m.MAX_STEP_MS), 0)
+
+    def bump(self):
+        self.version += 1
+        self.dirty = True
+
+    def reset(self):
+        self._defaults()
+        self.profiles[self.active] = self._snapshot()
+        self.bump()
+
+    def set(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+        self._clamp_all()
+        self.profiles[self.active] = self._snapshot()
+        self.bump()
+
+    # --- profiles
+    def names(self):
+        return list(self.profiles.keys())
+
+    def use(self, name):
+        if name in self.profiles:
+            self.active = name
+            self._apply(self.profiles[name])
+            self.bump()
+
+    def next_profile(self, step=1):
+        names = self.names()
+        if len(names) > 1:
+            self.use(names[(names.index(self.active) + step) % len(names)])
+
+    # --- undo
+    def checkpoint(self):
+        cur = self._state()
+        if cur != self.committed:
+            self.history.append(self.committed)
+            del self.history[:-40]
+            self.committed = cur
+
+    def undo(self):
+        self.checkpoint()
+        while self.history:
+            name, vals = self.history.pop()
+            if name in self.profiles:
+                self.active = name
+                self._apply(vals)
+                self.profiles[name] = self._snapshot()
+                self.committed = self._state()
+                self.bump()
+                return True
+        return False
+
+    def add(self, name):
+        name = name.strip()[:16]
+        if not name or name in self.profiles or len(self.profiles) >= MAX_PROFILES:
+            return False
+        self.profiles[name] = self._snapshot()  # starts as a copy of the current one
+        self.active = name
+        self.bump()
+        return True
+
+    def rename(self, old, new):
+        new = new.strip()[:16]
+        if not new or new in self.profiles or old not in self.profiles:
+            return False
+        self.profiles = {(new if k == old else k): v for k, v in self.profiles.items()}
+        if self.active == old:
+            self.active = new
+        self.bump()
+        return True
+
+    def delete(self, name):
+        if name not in self.profiles or len(self.profiles) <= 1:
+            return False
+        del self.profiles[name]
+        if self.active == name:
+            self.use(self.names()[0])
+        self.bump()
+        return True
+
+    # --- file
+    def load(self):
+        try:
+            with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        try:
+            if "profiles" in data:
+                profiles = {str(k)[:16]: dict(v) for k, v in data["profiles"].items()}
+                if profiles:
+                    self.profiles = dict(list(profiles.items())[:MAX_PROFILES])
+                self.on_top = bool(data.get("on_top", False))
+                self.hud = bool(data.get("hud", True))
+                active = data.get("active")
+                self.use(active if active in self.profiles else self.names()[0])
+            else:  # settings.json from the first version: one flat set of values
+                self._apply(data)
+                self.profiles = {"Default": self._snapshot()}
+                self.bump()
+        except (TypeError, ValueError, AttributeError):
+            pass
+        self.dirty = False
+        self.history = []
+        self.committed = self._state()
+
+    def save(self):
+        self.dirty = False
+        tmp = SETTINGS_PATH + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"active": self.active, "on_top": self.on_top, "hud": self.hud,
+                           "profiles": self.profiles}, f, indent=2)
+            os.replace(tmp, SETTINGS_PATH)
+        except OSError:
+            pass
+
+
+# ------------------------------------------------------------ macro thread
+
+class MacroWorker(threading.Thread):
+    """The macro, running beside the window and reading `Settings`."""
+
+    HOTKEYS = (VK_F4, m.VK_F5, m.VK_F6, m.VK_F7, m.VK_F8, m.VK_F9, m.VK_F10, m.VK_F11, m.VK_F12)
+
+    def __init__(self, settings):
+        super().__init__(daemon=True)
+        self.s = settings
+        self.stop_event = threading.Event()
+        # Read by the UI:
+        self.caps = m.is_capslock_on()
+        self.pulling = False
+        self.error = ""
+
+    def _hotkey(self, vk):
+        s = self.s
+        if vk == VK_F4:
+            if m.is_pressed(VK_MENU):  # Alt+F4 closes windows; leave it alone
+                return
+            s.next_profile(-1 if m.is_pressed(VK_SHIFT) else 1)
+            s.say(f"Profile: {s.active}")
+        elif vk == m.VK_F5:
+            s.reset()
+            s.say("Reset to defaults")
+        elif vk == m.VK_F6:
+            s.set(jitter=not s.jitter)
+            s.say("Jitter " + ("on" if s.jitter else "off"))
+        elif vk in (m.VK_F7, m.VK_F8):
+            s.set(pull_y=s.pull_y + (PULL_STEP if vk == m.VK_F8 else -PULL_STEP))
+            s.say(f"Vertical  {s.pull_y:.2f}")
+        elif vk in (m.VK_F9, m.VK_F10):
+            s.set(pull_x=s.pull_x + (PULL_STEP if vk == m.VK_F10 else -PULL_STEP))
+            s.say(f"Horizontal  {_lr(s.pull_x)}")
+        elif vk in (m.VK_F11, m.VK_F12):
+            s.set(step_ms=s.step_ms + (MS_STEP if vk == m.VK_F11 else -MS_STEP))
+            s.say(f"Interval  {s.step_ms:.0f} ms")
+
+    def run(self):
+        m.winmm.timeBeginPeriod(1)
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    self._loop()
+                except Exception as exc:  # never let the macro silently die
+                    self.pulling = False
+                    self.error = f"Macro error, restarting: {exc}"
+                    time.sleep(0.5)
+        finally:
+            m.winmm.timeEndPeriod(1)
+
+    def _loop(self):
+        """Main loop.
+
+        While pulling, it wakes about every millisecond and moves by
+        (pull per step) x (time passed / step interval). That keeps the
+        average speed exact whatever the step interval is, never loses the
+        part of a move that is over the 3 px safety cap (it is carried to
+        the next move), and stops the moment a button is released. Hotkeys
+        are read on every pass, so a quick tap is never missed.
+        """
+        down = {vk: False for vk in self.HOTKEYS}
+        acc_x = acc_y = 0.0
+        last = None
+        jitter_ms = 0.0
+        next_jitter = 0.0
+        blocked = False
+        while not self.stop_event.is_set():
+            for vk in self.HOTKEYS:
+                now = m.is_pressed(vk)
+                if now and not down[vk]:
+                    self._hotkey(vk)
+                down[vk] = now
+
+            caps = m.is_capslock_on()
+            if caps != self.caps and self.s.enabled:
+                self.s.say("Armed" if caps else "Standby")
+            self.caps = caps
+            active = (
+                self.s.enabled
+                and self.caps
+                and m.is_pressed(m.VK_RBUTTON)
+                and m.is_pressed(m.VK_LBUTTON)
+            )
+            self.pulling = active
+
+            if not active:
+                acc_x = acc_y = 0.0
+                last = None
+                jitter_ms = 0.0
+                time.sleep(0.004 if self.caps else 0.015)
+                continue
+
+            t = time.perf_counter()
+            if last is None:  # just started pulling
+                last = t
+                next_jitter = self.s.step_ms * random.randint(5, 15)
+            dt_ms = min((t - last) * 1000.0, 50.0)  # ignore stalls (sleep, lag)
+            last = t
+
+            step = self.s.step_ms
+            acc_x += self.s.pull_x * dt_ms / step
+            acc_y += self.s.pull_y * dt_ms / step
+
+            sx = int(_clamp(acc_x, -m.MAX_STEP, m.MAX_STEP))
+            sy = int(_clamp(acc_y, -m.MAX_STEP, m.MAX_STEP))
+            acc_x -= sx
+            acc_y -= sy
+            # Don't build up a big backlog that would be paid back as a jerk.
+            limit = 2 * m.MAX_STEP
+            acc_x = _clamp(acc_x, -limit, limit)
+            acc_y = _clamp(acc_y, -limit, limit)
+
+            if self.s.jitter:
+                jitter_ms += dt_ms
+                if jitter_ms >= next_jitter:
+                    jitter_ms = 0.0
+                    next_jitter = step * random.randint(5, 15)
+                    sx += random.choice((-1, 1))
+
+            if sx or sy:
+                try:
+                    m.move_rel(sx, sy)
+                    if blocked:
+                        self.error = ""
+                        blocked = False
+                except PermissionError as exc:
+                    if not blocked:
+                        self.error = str(exc)
+                        blocked = True
+                    time.sleep(0.05)
+                    continue
+            elif self.error.startswith("Macro error"):
+                self.error = ""
+            time.sleep(0.001)
+
+
+# ---------------------------------------------------------------- the window
+# Light "smart home dashboard" look: soft background, white rounded cards,
+# a violet gradient status card, pill toggles and round slider knobs.
+# Everything is drawn on one tkinter Canvas so corners can be rounded.
+
+BG = "#eef0f8"
+CARD = "#ffffff"
+CARD_EDGE = "#e3e6f1"
+TEXT = "#1e2240"
+MUTED = "#8a90a8"
+TRACK = "#e4e6f2"
+ACCENT = "#6c5ce7"
+GRAD_A = "#8e7cff"
+GRAD_B = "#5a46d6"
+GREEN = "#22c58b"
+AMBER = "#ffb547"
+RED = "#ff5c6c"
+FONT = "Segoe UI"
+
+W = 420          # window width
+PAD = 20         # outer margin
+R = 18           # card corner radius
+
+
+def _hex(c):
+    c = c.lstrip("#")
+    return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _mix(a, b, t):
+    a, b = _hex(a), _hex(b)
+    return "#%02x%02x%02x" % tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def round_rect(c, x1, y1, x2, y2, r, **kw):
+    r = min(r, (x2 - x1) / 2, (y2 - y1) / 2)
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+           x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return c.create_polygon(pts, smooth=True, **kw)
+
+
+def card(c, x1, y1, x2, y2, tag=None):
+    # soft shadow, then the card
+    round_rect(c, x1, y1 + 3, x2, y2 + 3, R, fill="#e2e5f2", outline="", tags=tag)
+    return round_rect(c, x1, y1, x2, y2, R, fill=CARD, outline=CARD_EDGE, tags=tag)
+
+
+def gradient_card(c, x1, y1, x2, y2, r, a, b):
+    """Rounded card filled with a left-to-right gradient, drawn column by column."""
+    round_rect(c, x1, y1 + 4, x2, y2 + 4, r, fill="#d9d4fb", outline="")
+    width = x2 - x1
+    for i in range(int(width) + 1):
+        x = x1 + i
+        dx = min(i, width - i)
+        off = 0.0
+        if dx < r:
+            off = r - (r * r - (r - dx) ** 2) ** 0.5
+        c.create_line(x, y1 + off, x, y2 - off, fill=_mix(a, b, i / width))
+
+
+class Toggle:
+    """Pill switch drawn on a canvas."""
+
+    def __init__(self, c, x, y, command, on="#ffffff", off="#d6d9e8",
+                 knob_on=ACCENT, knob_off="#ffffff", w=46, h=26):
+        self.c, self.cmd = c, command
+        self.on, self.off, self.knob_on, self.knob_off = on, off, knob_on, knob_off
+        self.x, self.y, self.w, self.h = x, y, w, h
+        self.tag = f"tg{id(self)}"
+        self.value = False
+        self.track = round_rect(c, x, y, x + w, y + h, h / 2, fill=off, outline="", tags=self.tag)
+        p = 3
+        self.knob = c.create_oval(x + p, y + p, x + h - p, y + h - p, fill=knob_off,
+                                  outline="", tags=self.tag)
+        c.tag_bind(self.tag, "<Button-1>", self._click)
+        c.tag_bind(self.tag, "<Enter>", lambda e: c.config(cursor="hand2"))
+        c.tag_bind(self.tag, "<Leave>", lambda e: c.config(cursor=""))
+
+    def _click(self, _e):
+        self.set(not self.value)
+        self.cmd(self.value)
+
+    def set(self, value):
+        if value == self.value:
+            return
+        self.value = value
+        p, h = 3, self.h
+        kx = self.x + (self.w - h if value else 0)
+        self.c.coords(self.knob, kx + p, self.y + p, kx + h - p, self.y + h - p)
+        self.c.itemconfig(self.track, fill=self.on if value else self.off)
+        self.c.itemconfig(self.knob, fill=self.knob_on if value else self.knob_off)
+
+
+class Slider:
+    """Thin rounded track, violet fill and a round knob, with snapping."""
+
+    def __init__(self, c, x, y, w, lo, hi, res, command, center_fill=False):
+        self.c, self.x, self.y, self.w = c, x, y, w
+        self.lo, self.hi, self.res, self.cmd = lo, hi, res, command
+        self.center_fill = center_fill  # fill from 0 (for the -10..10 slider)
+        self.tag = f"sl{id(self)}"
+        self.value = lo
+        c.create_rectangle(x - 10, y - 14, x + w + 10, y + 14, fill="", outline="", tags=self.tag)
+        c.create_line(x, y, x + w, y, fill=TRACK, width=6, capstyle="round", tags=self.tag)
+        self.fill = c.create_line(x, y, x, y, fill=ACCENT, width=6, capstyle="round", tags=self.tag)
+        self.shadow = c.create_oval(0, 0, 0, 0, fill="#d9dcec", outline="", tags=self.tag)
+        self.knob = c.create_oval(0, 0, 0, 0, fill=CARD, outline=ACCENT, width=3, tags=self.tag)
+        c.tag_bind(self.tag, "<Button-1>", self._drag)
+        c.tag_bind(self.tag, "<B1-Motion>", self._drag)
+        c.tag_bind(self.tag, "<Enter>", lambda e: c.config(cursor="hand2"))
+        c.tag_bind(self.tag, "<Leave>", lambda e: c.config(cursor=""))
+        self._draw()
+
+    def _to_x(self, v):
+        return self.x + (v - self.lo) / (self.hi - self.lo) * self.w
+
+    def _draw(self):
+        kx = self._to_x(self.value)
+        start = self._to_x(0) if self.center_fill else self.x
+        self.c.coords(self.fill, start, self.y, kx, self.y)
+        k = 9
+        self.c.coords(self.shadow, kx - k, self.y - k + 2, kx + k, self.y + k + 2)
+        self.c.coords(self.knob, kx - k, self.y - k, kx + k, self.y + k)
+
+    def _drag(self, e):
+        t = min(1.0, max(0.0, (e.x - self.x) / self.w))
+        v = self.lo + t * (self.hi - self.lo)
+        v = round(round(v / self.res) * self.res, 2)
+        if v != self.value:
+            self.value = v
+            self._draw()
+            self.cmd(v)
+
+    def contains(self, x, y):
+        return self.x - 12 <= x <= self.x + self.w + 12 and abs(y - self.y) <= 22
+
+    def _nudge(self, direction):
+        v = round(min(self.hi, max(self.lo, self.value + direction * self.res)), 2)
+        if v != self.value:
+            self.value = v
+            self._draw()
+            self.cmd(v)
+
+    def set(self, v):
+        self.value = v
+        self._draw()
+
+
+class Hud:
+    """Small on-screen note at the top of the screen, shown when a hotkey
+    changes something, so you can see the new value without alt-tabbing.
+
+    The window stays mapped and is hidden with alpha 0; it is click-through
+    and never takes focus from the game. (It shows over windowed and
+    borderless games, not over exclusive fullscreen.)
+    """
+
+    def __init__(self, root):
+        self.root = root
+        self.after_id = None
+        t = self.win = tk.Toplevel(root)
+        t.overrideredirect(True)
+        t.attributes("-topmost", True)
+        t.attributes("-alpha", 0.0)
+        t.configure(bg=TEXT)
+        self.label = tk.Label(t, text="", fg="white", bg=TEXT, font=(FONT, 12, "bold"),
+                              padx=18, pady=8)
+        self.label.pack()
+        t.update_idletasks()
+        self.hwnd = None
+        try:
+            import ctypes
+            self.u = ctypes.windll.user32
+            self.hwnd = self.u.GetParent(t.winfo_id()) or t.winfo_id()
+            GWL_EXSTYLE = -20
+            style = self.u.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
+            # layered | click-through | tool window (no taskbar) | never activate
+            self.u.SetWindowLongW(self.hwnd, GWL_EXSTYLE,
+                                  style | 0x80000 | 0x20 | 0x80 | 0x08000000)
+        except Exception:
+            pass
+
+    def show(self, text):
+        t = self.win
+        self.label.config(text=text)
+        t.update_idletasks()
+        w, h = t.winfo_reqwidth(), t.winfo_reqheight()
+        x, y = (t.winfo_screenwidth() - w) // 2, 36
+        t.geometry(f"{w}x{h}+{x}+{y}")
+        t.update_idletasks()
+        if self.hwnd:
+            # Back on top of the game: HWND_TOPMOST with
+            # SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE, so focus never moves.
+            self.u.SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x0002 | 0x0001 | 0x0010)
+        t.attributes("-alpha", 0.9)
+        if self.after_id:
+            self.root.after_cancel(self.after_id)
+        self.after_id = self.root.after(1400, self.hide)
+
+    def hide(self):
+        self.after_id = None
+        self.win.attributes("-alpha", 0.0)
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.s = Settings()
+        self.s.load()
+        self.worker = MacroWorker(self.s)
+        self.seen_version = -1
+        self.admin = m.is_admin()
+        self.last_state = None
+        self.last_change = time.monotonic()
+        self.chip_key = None
+
+        root.title("Attack Shark Macro")
+        root.configure(bg=BG)
+        root.resizable(False, False)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+
+        H = 762
+        c = self.c = tk.Canvas(root, width=W, height=H, bg=BG, highlightthickness=0, bd=0)
+        c.pack()
+        x1, x2 = PAD, W - PAD
+
+        # ---- header
+        c.create_text(x1, 24, text="Attack Shark", anchor="nw", fill=TEXT, font=(FONT, 17, "bold"))
+        c.create_text(x1, 52, text="Recoil control", anchor="nw", fill=MUTED, font=(FONT, 10))
+        self.pill_bg = round_rect(c, x2 - 104, 26, x2, 54, 14, fill=TRACK, outline="")
+        self.pill_dot = c.create_oval(x2 - 92, 36, x2 - 84, 44, fill=MUTED, outline="")
+        self.pill_txt = c.create_text(x2 - 76, 40, text="", anchor="w", fill=TEXT,
+                                      font=(FONT, 9, "bold"))
+        self.pin_bg = round_rect(c, x2 - 172, 26, x2 - 112, 54, 14, fill=TRACK, outline="",
+                                 tags="pin")
+        self.pin_txt = c.create_text(x2 - 142, 40, text="On top", fill=MUTED,
+                                     font=(FONT, 9, "bold"), tags="pin")
+        self._clickable("pin", self._on_pin)
+        self.hud_bg = round_rect(c, x2 - 224, 26, x2 - 180, 54, 14, fill=TRACK, outline="",
+                                 tags="hudpill")
+        self.hud_txt = c.create_text(x2 - 202, 40, text="HUD", fill=MUTED,
+                                     font=(FONT, 9, "bold"), tags="hudpill")
+        self._clickable("hudpill", self._on_hud)
+
+        # ---- status hero card
+        hy1, hy2 = 82, 206
+        gradient_card(c, x1, hy1, x2, hy2, R, GRAD_A, GRAD_B)
+        self.hero_label = c.create_text(x1 + 22, hy1 + 22, text="STATUS", anchor="nw",
+                                        fill="#d8d2ff", font=(FONT, 9, "bold"))
+        self.hero_title = c.create_text(x1 + 22, hy1 + 40, text="", anchor="nw", fill="white",
+                                        font=(FONT, 24, "bold"))
+        self.hero_sub = c.create_text(x1 + 22, hy1 + 84, text="", anchor="nw", fill="#ece9ff",
+                                      font=(FONT, 9))
+        c.create_text(x2 - 22, hy1 + 22, text="Macro", anchor="ne", fill="#d8d2ff",
+                      font=(FONT, 9, "bold"))
+        self.enable = Toggle(c, x2 - 22 - 52, hy1 + 44, self._on_enabled,
+                             on="#ffffff", off="#7c6af0", knob_on=ACCENT, knob_off="#c9c1ff",
+                             w=52, h=28)
+
+        # ---- profiles card
+        py1, py2 = 224, 304
+        card(c, x1, py1, x2, py2)
+        c.create_text(x1 + 20, py1 + 16, text="Profiles", anchor="nw", fill=TEXT,
+                      font=(FONT, 12, "bold"))
+        c.create_text(x2 - 20, py1 + 19, text="F4 / Shift+F4  ·  right-click to edit", anchor="ne",
+                      fill=MUTED, font=(FONT, 8))
+        self.chip_area = (x1 + 18, py1 + 44, x2 - 18)
+
+        # ---- pull settings card
+        sy1 = py2 + 16
+        sy2 = sy1 + 262
+        card(c, x1, sy1, x2, sy2)
+        c.create_text(x1 + 20, sy1 + 18, text="Pull settings", anchor="nw", fill=TEXT,
+                      font=(FONT, 12, "bold"))
+        rows = [
+            ("Vertical pull", "F7 / F8", Y_MIN, Y_MAX, PULL_STEP, self._on_y, False),
+            ("Horizontal", "F9 / F10", X_MIN, X_MAX, PULL_STEP, self._on_x, True),
+            ("Step interval", "F11 / F12", m.MIN_STEP_MS, m.MAX_STEP_MS, MS_STEP, self._on_ms, False),
+        ]
+        self.sliders, self.values = [], []
+        ry = sy1 + 56
+        for i, (label, keys, lo, hi, res, cmd, center) in enumerate(rows):
+            t = c.create_text(x1 + 20, ry, text=label, anchor="w", fill=TEXT, font=(FONT, 10))
+            bx = c.bbox(t)[2] + 8
+            kb = c.create_text(bx + 7, ry, text=keys, anchor="w", fill=MUTED, font=(FONT, 8))
+            kx1, ky1, kx2, ky2 = c.bbox(kb)
+            chip = round_rect(c, kx1 - 7, ky1 - 2, kx2 + 7, ky2 + 2, 8, fill="#f1f2f8", outline="")
+            c.tag_raise(kb, chip)
+            self.values.append(c.create_text(x2 - 20, ry, text="", anchor="e", fill=ACCENT,
+                                             font=(FONT, 11, "bold"), tags=f"val{i}"))
+            # Double-click the number to type an exact value.
+            c.tag_bind(f"val{i}", "<Double-Button-1>",
+                       lambda e, i=i, lab=label, lo=lo, hi=hi, cmd=cmd: self._type_value(i, lab, lo, hi, cmd))
+            c.tag_bind(f"val{i}", "<Enter>", lambda e: c.config(cursor="xterm"))
+            c.tag_bind(f"val{i}", "<Leave>", lambda e: c.config(cursor=""))
+            self.sliders.append(Slider(c, x1 + 28, ry + 28, (x2 - x1) - 56, lo, hi, res, cmd,
+                                       center_fill=center))
+            ry += 64
+        self.rate = c.create_text(x1 + 20, sy2 - 22, text="", anchor="w", fill=MUTED,
+                                  font=(FONT, 9))
+
+        # ---- bottom row: jitter + reset
+        by1, by2 = sy2 + 16, sy2 + 16 + 74
+        mid = (x1 + x2) / 2
+        card(c, x1, by1, mid - 6, by2)
+        c.create_text(x1 + 18, by1 + 22, text="Jitter", anchor="nw", fill=TEXT,
+                      font=(FONT, 11, "bold"))
+        c.create_text(x1 + 18, by1 + 44, text="Wiggle  ·  F6", anchor="nw",
+                      fill=MUTED, font=(FONT, 8))
+        self.jitter = Toggle(c, mid - 6 - 18 - 46, by1 + 24, self._on_jitter,
+                             on=ACCENT, off="#d6d9e8", knob_on="#ffffff", knob_off="#ffffff")
+
+        card(c, mid + 6, by1, x2, by2, tag="reset")
+        c.create_oval(mid + 22, by1 + 19, mid + 58, by1 + 55, fill="#efedff", outline="",
+                      tags="reset")
+        c.create_text(mid + 40, by1 + 37, text="↺", fill=ACCENT, font=(FONT, 15, "bold"),
+                      tags="reset")
+        c.create_text(mid + 70, by1 + 22, text="Reset", anchor="nw", fill=TEXT,
+                      font=(FONT, 11, "bold"), tags="reset")
+        c.create_text(mid + 70, by1 + 44, text="Defaults  ·  F5", anchor="nw",
+                      fill=MUTED, font=(FONT, 8), tags="reset")
+        self._clickable("reset", self._on_reset)
+
+        # ---- footer
+        c.create_text(W / 2, by2 + 24, text="Hotkeys work while you play  ·  scroll a slider for fine steps",
+                      fill=MUTED, font=(FONT, 9))
+        c.create_text(W / 2, by2 + 42, text="Double-click a value to type it  ·  Ctrl+Z undo  ·  Ctrl+1-5 profile",
+                      fill=MUTED, font=(FONT, 9))
+        self.err = c.create_text(W / 2, by2 + 64, text="", fill=RED, font=(FONT, 9),
+                                 width=W - 2 * PAD, justify="center")
+        self.err_text = ""
+
+        root.attributes("-topmost", self.s.on_top)
+        self.hud = Hud(root)
+        root.after(50, root.focus_force)  # the HUD window was created last; give focus back
+        self.seen_notice = self.s.notice[0]
+        root.bind("<Control-z>", lambda e: self.s.undo())
+        root.bind("<Control-Z>", lambda e: self.s.undo())
+        for n in range(1, MAX_PROFILES + 1):
+            root.bind(f"<Control-Key-{n}>", lambda e, n=n: self._pick(n - 1))
+        # Mouse wheel over a slider = one fine step (canvas items can't bind the wheel).
+        c.bind("<MouseWheel>", lambda e: self._wheel(e, 1 if e.delta > 0 else -1))
+        c.bind("<Button-4>", lambda e: self._wheel(e, 1))
+        c.bind("<Button-5>", lambda e: self._wheel(e, -1))
+        self.worker.start()
+        self._tick()
+
+    def _wheel(self, e, direction):
+        for sl in self.sliders:
+            if sl.contains(e.x, e.y):
+                sl._nudge(direction)
+
+    def _clickable(self, tag, fn):
+        c = self.c
+        c.tag_bind(tag, "<Button-1>", lambda e: fn())
+        c.tag_bind(tag, "<Enter>", lambda e: c.config(cursor="hand2"))
+        c.tag_bind(tag, "<Leave>", lambda e: c.config(cursor=""))
+
+    # --- profile chips
+    def _draw_chips(self):
+        c, s = self.c, self.s
+        c.delete("chip")
+        x0, y, xmax = self.chip_area
+        names = s.names()
+        show_add = len(names) < MAX_PROFILES
+        for limit in (16, 14, 12, 10, 9, 8, 7, 6, 5):
+            items = []
+            x = x0
+            for n in names:
+                label = n if len(n) <= limit else n[:limit - 1] + "\u2026"
+                t = c.create_text(0, 0, text=label, font=(FONT, 9, "bold"), tags="chip")
+                w = c.bbox(t)[2] - c.bbox(t)[0] + 26
+                c.delete(t)
+                items.append((n, label, x, w))
+                x += w + 8
+            if x + (34 if show_add else 0) <= xmax + 8:
+                break
+        for i, (n, label, x, w) in enumerate(items):
+            tag = f"chip{i}"
+            on = n == s.active
+            round_rect(c, x, y, x + w, y + 28, 14, fill=ACCENT if on else "#f1f2f8",
+                       outline="", tags=("chip", tag))
+            c.create_text(x + w / 2, y + 14, text=label, fill="white" if on else TEXT,
+                          font=(FONT, 9, "bold"), tags=("chip", tag))
+            self._clickable(tag, lambda n=n: self.s.use(n))
+            c.tag_bind(tag, "<Button-3>", lambda e, n=n: self._chip_menu(e, n))
+        if show_add:
+            x = items[-1][2] + items[-1][3] + 8 if items else x0
+            round_rect(c, x, y, x + 28, y + 28, 14, fill=CARD, outline=ACCENT,
+                       tags=("chip", "chipadd"))
+            c.create_text(x + 14, y + 13, text="+", fill=ACCENT, font=(FONT, 12, "bold"),
+                          tags=("chip", "chipadd"))
+            self._clickable("chipadd", self._add_profile)
+
+    def _ask(self, title, prompt, initial=""):
+        return simpledialog.askstring(title, prompt, initialvalue=initial, parent=self.root)
+
+    def _add_profile(self):
+        name = self._ask("New profile", "Name (for example the game). It starts as a copy\n"
+                         "of the current settings:")
+        if name:
+            self.s.add(name)
+
+    def _chip_menu(self, e, name):
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="Rename", command=lambda: self._rename(name))
+        menu.add_command(label="Delete", command=lambda: self.s.delete(name),
+                         state="normal" if len(self.s.profiles) > 1 else "disabled")
+        menu.tk_popup(e.x_root, e.y_root)
+
+    def _rename(self, name):
+        new = self._ask("Rename profile", "New name:", name)
+        if new:
+            self.s.rename(name, new)
+
+    def _on_pin(self):
+        self.s.on_top = not self.s.on_top
+        self.root.attributes("-topmost", self.s.on_top)
+        self.s.bump()
+
+    def _on_hud(self):
+        self.s.hud = not self.s.hud
+        self.s.bump()
+        if self.s.hud:
+            self.hud.show("On-screen display on")
+
+    def _pick(self, index):
+        names = self.s.names()
+        if index < len(names):
+            self.s.use(names[index])
+
+    def _type_value(self, i, label, lo, hi, cmd):
+        cur = (self.s.pull_y, self.s.pull_x, self.s.step_ms)[i]
+        v = simpledialog.askfloat(label, f"{label} ({lo:g} to {hi:g}):", initialvalue=cur,
+                                  minvalue=lo, maxvalue=hi, parent=self.root)
+        if v is not None:
+            cmd(v)
+
+    # --- UI -> settings
+    def _on_enabled(self, v):
+        self.s.enabled = v
+        self.s.bump()
+
+    def _on_y(self, v):
+        self.s.set(pull_y=v)
+
+    def _on_x(self, v):
+        self.s.set(pull_x=v)
+
+    def _on_ms(self, v):
+        self.s.set(step_ms=v)
+
+    def _on_jitter(self, v):
+        self.s.set(jitter=v)
+
+    def _on_reset(self):
+        self.s.reset()
+
+    # --- settings -> UI (also picks up hotkey changes)
+    def _tick(self):
+        s, c, w = self.s, self.c, self.worker
+        if s.version != self.seen_version:
+            self.seen_version = s.version
+            for sl, v in zip(self.sliders, (s.pull_y, s.pull_x, s.step_ms)):
+                sl.set(v)
+            c.itemconfig(self.values[0], text=f"{s.pull_y:.2f}")
+            c.itemconfig(self.values[1], text=_lr(s.pull_x))
+            c.itemconfig(self.values[2], text=f"{s.step_ms:.0f} ms")
+            per_s = 1000.0 / s.step_ms
+            c.itemconfig(self.rate, text=f"About {s.pull_y * per_s:.1f} px/s down  ·  "
+                                         f"{_lr_rate(s.pull_x * per_s)}")
+            self.jitter.set(s.jitter)
+            self.enable.set(s.enabled)
+            key = (tuple(s.names()), s.active)
+            if key != self.chip_key:
+                self.chip_key = key
+                self._draw_chips()
+            c.itemconfig(self.hero_label, text=f"STATUS  \u00b7  {s.active.upper()}")
+            c.itemconfig(self.pin_bg, fill=ACCENT if s.on_top else TRACK)
+            c.itemconfig(self.pin_txt, fill="white" if s.on_top else MUTED)
+            c.itemconfig(self.hud_bg, fill=ACCENT if s.hud else TRACK)
+            c.itemconfig(self.hud_txt, fill="white" if s.hud else MUTED)
+            self.last_change = time.monotonic()
+
+        # Save (and take an undo checkpoint) shortly after the last change,
+        # not on every slider pixel.
+        if s.dirty and time.monotonic() - self.last_change > 0.8:
+            s.checkpoint()
+            s.save()
+
+        n, text = s.notice
+        if n != self.seen_notice:
+            self.seen_notice = n
+            if s.hud:
+                self.hud.show(text)
+
+        if not s.enabled:
+            state = ("Off", "OFF", MUTED, "Macro is switched off")
+        elif w.pulling:
+            state = ("Pulling", "PULLING", GREEN, "Holding both buttons")
+        elif w.caps:
+            state = ("Armed", "ARMED", AMBER, "Hold right + left click to pull")
+        else:
+            state = ("Standby", "STANDBY", MUTED, "Turn Caps Lock on to arm")
+        admin = "Admin: yes" if self.admin else "Admin: NO, may not work in games"
+        key = state + (admin,)
+        if key != self.last_state:
+            self.last_state = key
+            title, pill, dot, sub = state
+            c.itemconfig(self.hero_title, text=title)
+            c.itemconfig(self.hero_sub, text=f"{sub}\n{admin}")
+            c.itemconfig(self.pill_txt, text=pill)
+            c.itemconfig(self.pill_dot, fill=dot)
+
+        err = f"{w.error}. Close and run again as administrator." if w.error else ""
+        if err != self.err_text:
+            self.err_text = err
+            c.itemconfig(self.err, text=err)
+        self.root.after(50, self._tick)
+
+    def close(self):
+        self.worker.stop_event.set()
+        self.worker.join(timeout=1.5)
+        self.s.save()
+        self.root.destroy()
+
+
+# ------------------------------------------------------------ start-up
+
+def _relaunch_as_admin():
+    """If not admin, restart this script elevated with pythonw (no console).
+
+    Returns True if an elevated copy was started and this one should exit.
+    If the user says No to the prompt, we carry on without admin.
+    """
+    if getattr(sys, "frozen", False) or m.is_admin() or "--no-elevate" in sys.argv:
+        return False
+    import ctypes
+    exe = sys.executable
+    pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    if os.path.exists(pyw):
+        exe = pyw
+    script = os.path.abspath(__file__)
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, f'"{script}" --no-elevate',
+                                             APP_DIR, 1)
+    return rc > 32
+
+
+def _hide_console():
+    try:
+        import ctypes
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 0)
+    except Exception:
+        pass
+
+
+_INSTANCE_MUTEX = None
+
+
+def _already_running():
+    """True if another copy of the window is open (two copies = double pull)."""
+    global _INSTANCE_MUTEX
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        _INSTANCE_MUTEX = k32.CreateMutexW(None, False, "Local\\AttackSharkMacroUI")
+        return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+    except Exception:
+        return False
+
+
+def main():
+    if _relaunch_as_admin():
+        return
+    if _already_running():
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, "Attack Shark Macro is already open.\n"
+                                         "Check your taskbar.", "Attack Shark Macro", 0x40)
+        return
+    _hide_console()
+    # Note: no DPI-awareness call on purpose. The layout is drawn in pixels,
+    # so we let Windows scale the whole window on high-DPI screens.
+    try:
+        # Own taskbar icon instead of being grouped under Python's.
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AttackShark.Macro")
+    except Exception:
+        pass
+    root = tk.Tk()
+    icon = os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "icon.ico")
+    if os.path.exists(icon):
+        try:
+            root.iconbitmap(default=icon)
+        except tk.TclError:
+            pass
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
