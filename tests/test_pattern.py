@@ -533,6 +533,14 @@ class PatternGraphTest(unittest.TestCase):
         menu.unpost()
         menu.invoke(1)  # Hard first kick, then settle
         self.assertEqual(s.curve, ui.CURVE_PRESETS[1][1])
+        shaky = ((0.0, 0.0), (100.0, 150.0), (250.0, 10.0), (400.0, 160.0), (550.0, 0.0),
+                 (700.0, 150.0))
+        s.set(curve=shaky)
+        menu = self.app._pattern_menu(e, "curve")
+        menu.unpost()
+        menu.invoke(menu.index("Smooth out (less shaking)"))
+        self.assertEqual(s.curve, ui.smooth_out("curve", shaky))
+        self.assertNotEqual(s.curve, shaky)
 
     def test_recorded_sprays_show_next_to_the_path(self):
         c, s = self.app.c, self.app.s

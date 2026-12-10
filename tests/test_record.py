@@ -147,8 +147,22 @@ class FromRecordingTest(unittest.TestCase):
         self.assertGreater(curve[0][1], 150)          # strong at the start
         self.assertLess(curve[-1][1], 100)            # weaker at the end
         self.assertLessEqual(max(v for _t, v in curve), ui.STRENGTH_MAX)
-        self.assertLessEqual(worst_miss(vals, speed, 1500), 4.0)
+        # The pull down is smoothed a lot (so a hand catching up doesn't
+        # make it shake): a fast change like this kick is rounded off.
+        self.assertLessEqual(worst_miss(vals, speed, 1500), 8.0)
         self.assertLessEqual(info["error_px"], 4.0)
+
+    def test_a_hand_catching_up_does_not_make_it_shake(self):
+        # Strong, nothing, strong, nothing every 150 ms (what a hand
+        # catching up with recoil does): played back, that shook the aim
+        # up and down. The pattern pulls evenly instead, the same distance.
+        def speed(t):
+            return 0.0, (0.5 if (t // 150) % 2 == 0 else 0.0)
+        vals, _info = ui.pattern_from_recording(hand(speed, 1500), 1500, 50)
+        sp = ui.Spray(0, vals["pull_y"], vals["step_ms"], curve=vals["curve"])
+        rates = [sp.rate(t)[1] for t in range(300, 1200, 10)]
+        self.assertLess(max(rates) - min(rates), 0.1)  # was 0.5 to 0 and back
+        self.assertAlmostEqual(replay(vals, 1500)[-1][1], 375, delta=3)
 
     def test_sideways_becomes_the_sideways_pattern(self):
         def speed(t):
@@ -172,7 +186,8 @@ class FromRecordingTest(unittest.TestCase):
             return 0.0, (0.0 if t < 200 else 0.25)
         vals, _info = ui.pattern_from_recording(hand(speed, 1200), 1200, 50)
         self.assertLess(vals["curve"][0][1], 20)
-        self.assertLessEqual(worst_miss(vals, speed, 1200), 4.0)
+        self.assertLessEqual(replay(vals, 1200)[140][1], 1)  # not before you
+        self.assertLessEqual(worst_miss(vals, speed, 1200), 10.0)  # the corner, rounded
 
     def test_fast_peak_raises_the_pull_so_the_curve_fits(self):
         # Peak 5x the average: the curve would need 500%; the pull goes up.
@@ -230,6 +245,46 @@ class FromRecordingTest(unittest.TestCase):
         smp = [(-5.0, 0, 50)] + hand(lambda t: (0, 0.2), 500) + [(500.0, 0, 50)]
         _vals, info = ui.pattern_from_recording(smp, 500, 50)
         self.assertEqual(info["down"], 100)
+
+
+class SmoothOutTest(unittest.TestCase):
+    # Gun 1 on the owner's PC, recorded before recordings were smoothed.
+    CURVE = ((0.0, 4.0), (610.0, 134.0), (660.0, 145.0), (800.0, 11.0), (1000.0, 154.0),
+             (1190.0, 0.0), (1370.0, 200.0), (1580.0, 0.0), (1690.0, 36.0), (1790.0, 200.0),
+             (1900.0, 0.0), (2020.0, 19.0))
+    DRIFT = ((0.0, -1.91), (320.0, 0.54), (620.0, -4.1), (670.0, -2.9), (1310.0, 0.28),
+             (1360.0, -4.56), (1410.0, -6.48), (1570.0, 1.25), (1740.0, -5.07), (1790.0, -10.0),
+             (1840.0, -4.87), (2020.0, 1.53))
+
+    def swing(self, sp, axis, end):
+        rates = [sp.rate(t)[axis] for t in range(0, end, 10)]
+        return sum(abs(b - a) for a, b in zip(rates, rates[1:]))
+
+    def test_the_shaking_pattern_pulls_evenly_and_as_far(self):
+        before = ui.Spray(0, 18.81, 31, curve=self.CURVE)
+        after = ui.Spray(0, 18.81, 31, curve=ui.smooth_out("curve", self.CURVE))
+        self.assertLess(self.swing(after, 1, 2300), self.swing(before, 1, 2300) / 5)
+        self.assertLess(after.peak(), 700)  # was 1214 px/s
+        for end in (1000, 2020, 3000):
+            self.assertAlmostEqual(after.moved(0, end)[1], before.moved(0, end)[1],
+                                   delta=0.03 * before.moved(0, end)[1])
+        pts = ui.smooth_out("curve", self.CURVE)
+        self.assertEqual(pts, ui.clean_pattern(pts, ui.STRENGTH_MIN, ui.STRENGTH_MAX, 1.0))
+
+    def test_sideways_too(self):
+        before = ui.Spray(0, 0, 31, drift=self.DRIFT)
+        after = ui.Spray(0, 0, 31, drift=ui.smooth_out("drift", self.DRIFT))
+        self.assertLess(self.swing(after, 0, 2300), self.swing(before, 0, 2300) / 2)
+        self.assertAlmostEqual(after.moved(0, 2020)[0], before.moved(0, 2020)[0], delta=3)
+
+    def test_no_pull_at_the_start_stays(self):
+        curve = ((0.0, 0.0), (200.0, 0.0), (210.0, 150.0), (400.0, 20.0), (600.0, 150.0))
+        smooth = ui.Spray(0, 10, 50, curve=ui.smooth_out("curve", curve))
+        self.assertEqual(smooth.moved(0, 200)[1], 0.0)
+
+    def test_short_patterns_stay(self):
+        self.assertEqual(ui.smooth_out("curve", ((0.0, 80.0), (300.0, 60.0))),
+                         ((0.0, 80.0), (300.0, 60.0)))
 
 
 class FromTakesTest(unittest.TestCase):
