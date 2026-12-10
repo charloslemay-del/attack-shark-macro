@@ -59,16 +59,33 @@ CAL_DIRS = ((0, 1), (0, -1), (1, 0), (-1, 0))
 MAX_LAG_S = 0.20        # input lag searched up to this
 CAL_MIN_PX = 1.5        # the picture must move at least this far per ramp
 CAL_MAX_MISS = 0.25     # ... and match a straight counts-to-pixels rule this well
+WHY_NO_FRAMES = "no picture from the screen"
+WHY_BLACK = "the screen capture is black"
+WHY_STILL = "the picture didn't move when the mouse did"
+WHY_LOST = "couldn't follow the picture (aim at something with detail)"
 
 
 # ------------------------------------------------------------ profiles
-def profiles(green, pitch, x0=0):
-    """Row sums and column sums of a PATCH_W x PATCH_H patch at column x0
-    of a strip of green bytes, `pitch` bytes per row."""
-    rows = array("H", [sum(green[r * pitch + x0:r * pitch + x0 + PATCH_W])
-                       for r in range(PATCH_H)])
-    end = PATCH_H * pitch
-    cols = array("H", [sum(green[x0 + c:end:pitch]) for c in range(PATCH_W)])
+def profiles(green, pitch, count):
+    """Row sums and column sums of `count` PATCH_W x PATCH_H patches side
+    by side in a strip of green bytes, `pitch` bytes per row: ([rows per
+    patch], [cols per patch])."""
+    rows = [array("H", [sum(green[r * pitch + x0:r * pitch + x0 + PATCH_W])
+                        for r in range(PATCH_H)])
+            for x0 in range(0, count * PATCH_W, PATCH_W)]
+    # Columns: every row as one big number with a 16 bit lane per pixel,
+    # added up (a column's sum fits in its lane: 120 x 255 < 65536).
+    lanes = bytearray(2 * pitch * PATCH_H)
+    lanes[0::2] = green[:pitch * PATCH_H]
+    total = 0
+    step = 2 * pitch
+    for r in range(PATCH_H):
+        total += int.from_bytes(lanes[r * step:(r + 1) * step], "little")
+    sums = array("H")
+    sums.frombytes(total.to_bytes(step, "little"))
+    if sys.byteorder != "little":
+        sums.byteswap()
+    cols = [sums[x0:x0 + PATCH_W] for x0 in range(0, count * PATCH_W, PATCH_W)]
     return rows, cols
 
 
@@ -278,27 +295,19 @@ def _window_mean(times, track_p, a, b):
     return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
 
 
-def calibrate(frames, t0, moves, user=()):
-    """Calibration from the frames seen while `moves` [(t, dx, dy)]
-    (absolute times) were sent, starting at t0, and your own mouse moves
-    `user` [(t, dx, dy)] meanwhile. Returns (Calibration, "") or
-    (None, why not)."""
-    if len(frames) < 10:
-        return None, "no picture from the screen"
-    first = frames[0][1]
-    if all(not any(r) for r in first):
-        return None, "the screen capture is black"
-    times = [f[0] for f in frames]
-    pos, breaks = track(frames)
-    n = len(first)
-    # Where each patch's picture was at rest before and after each ramp.
-    edges = [t0 + CAL_LEAD_S]
-    for _ in CAL_DIRS:
-        edges.append(edges[-1] + CAL_RAMP_S + CAL_REST_S)
-    windows = [(e - CAL_MEASURE_S, e) for e in edges]
-    both = sorted(list(moves) + list(user))
-    counts = [_counts_at(both, a - MAX_LAG_S / 2) for a, _b in windows]
+def _fit(times, pos, breaks, both, windows, lag):
+    """Per patch: counts to pixels (2x2, least squares over the ramps) from
+    where the picture rested between them, the mouse counted `lag` before
+    each frame. Returns (to_counts, px per count per patch, used)."""
+    n = len(pos[0])
+    counts = []
+    for a, b in windows:
+        here = [_counts_at(both, t - lag) for t in times if a <= t < b]
+        counts.append((sum(c[0] for c in here) / len(here), sum(c[1] for c in here) / len(here))
+                      if here else None)
     to_counts, ppc, used = [None] * n, [], []
+    if any(c is None for c in counts):
+        return to_counts, ppc, used
     for p in range(n):
         track_p = [q[p] for q in pos]
         # A patch that lost the picture or started again moved by an
@@ -333,27 +342,62 @@ def calibrate(frames, t0, moves, user=()):
         to_counts[p] = inv
         used.append(p)
         ppc.append((math.hypot(mx[0][0], mx[1][0]), math.hypot(mx[0][1], mx[1][1])))
-    if len(used) < 2:
-        if all(max(abs(v[0]) + abs(v[1]) for v in (q[p] for q in pos if q[p])) < CAL_MIN_PX
-               for p in range(n) if any(q[p] for q in pos)):
-            return None, "the picture didn't move when the mouse did"
-        return None, "couldn't follow the picture (aim at something with detail)"
-    px_per_count = (_median([v[0] for v in ppc]), _median([v[1] for v in ppc]))
-    cal = Calibration(to_counts, 0.0, px_per_count, used)
-    # Input lag: how late the picture follows the moves.
+    return to_counts, ppc, used
+
+
+def _lag(frames, t0, both, cal, pos, breaks):
+    """How late the picture follows the mouse (s): the delay that lines
+    the camera's path up best with the counts sent."""
     view = camera(frames, cal, pos, breaks)
     best, lag = None, 0.0
     for ms in range(0, int(MAX_LAG_S * 1000) + 1):
         lag_s = ms / 1000.0
         err = 0.0
-        for t, v in zip(times, view):
-            if v is None or t < t0:
+        for f, v in zip(frames, view):
+            if v is None or f[0] < t0:
                 continue
-            c = _counts_at(both, t - lag_s)
+            c = _counts_at(both, f[0] - lag_s)
             err += (v[0] - c[0]) ** 2 + (v[1] - c[1]) ** 2
         if best is None or err < best:
             best, lag = err, lag_s
-    cal.lag = lag
+    return lag
+
+
+def calibrate(frames, t0, moves, user=()):
+    """Calibration from the frames seen while `moves` [(t, dx, dy)]
+    (absolute times) were sent, starting at t0, and your own mouse moves
+    `user` [(t, dx, dy)] meanwhile. Returns (Calibration, "") or
+    (None, why not)."""
+    if len(frames) < 10:
+        return None, WHY_NO_FRAMES
+    first = frames[0][1]
+    if all(not any(r) for r in first):
+        return None, WHY_BLACK
+    times = [f[0] for f in frames]
+    pos, breaks = track(frames)
+    n = len(first)
+    # Where each patch's picture rested before and after each ramp.
+    edges = [t0 + CAL_LEAD_S]
+    for _ in CAL_DIRS:
+        edges.append(edges[-1] + CAL_RAMP_S + CAL_REST_S)
+    windows = [(e - CAL_MEASURE_S, e) for e in edges]
+    both = sorted(list(moves) + list(user))
+    # The input lag isn't known yet: a guess, then again with the lag found
+    # (it matters when your hand moved meanwhile).
+    lag, cal = MAX_LAG_S / 4, None
+    for _ in range(2):
+        to_counts, ppc, used = _fit(times, pos, breaks, both, windows, lag)
+        if len(used) < 2:
+            break
+        px_per_count = (_median([v[0] for v in ppc]), _median([v[1] for v in ppc]))
+        cal = Calibration(to_counts, 0.0, px_per_count, used)
+        lag = _lag(frames, t0, both, cal, pos, breaks)
+        cal.lag = lag
+    if cal is None:
+        if all(max(abs(v[0]) + abs(v[1]) for v in (q[p] for q in pos if q[p])) < CAL_MIN_PX
+               for p in range(n) if any(q[p] for q in pos)):
+            return None, WHY_STILL
+        return None, WHY_LOST
     return cal, ""
 
 
@@ -446,6 +490,7 @@ DXGI_ERROR_NOT_FOUND = 0x887A0002
 DXGI_ERROR_ACCESS_LOST = 0x887A0026
 DXGI_ERROR_WAIT_TIMEOUT = 0x887A0027
 D3D11_USAGE_STAGING = 3
+FORMATS_8BIT = (87, 88, 91, 28, 29)  # BGRA, BGRX, BGRA sRGB, RGBA, RGBA sRGB: green is byte 1
 D3D11_CPU_ACCESS_READ = 0x20000
 D3D11_MAP_READ = 1
 D3D11_SDK_VERSION = 7
@@ -645,13 +690,27 @@ if ctypes is not None and sys.platform == "win32":  # pragma: no cover - Windows
                 raise CaptureError(f"Desktop Duplication refused ({_hr(hr):#x})")
             desc = DXGI_OUTDUPL_DESC()
             _com(self.dupl, 7, ctypes.byref(desc), restype=None)
-            self.width, self.height, self.format = desc.Width, desc.Height, desc.Format
+            self.width, self.height = desc.Width, desc.Height
             self.rects = patch_rects(self.width, self.height)
-            tex = D3D11_TEXTURE2D_DESC(PATCH_W * len(self.rects), PATCH_H, 1, 1, self.format, 1, 0,
+            self.format = None  # the staging texture is made for the first frame's format
+
+        def _staging(self, fmt):
+            """A texture the patches are copied to and read from, in the
+            frame's own format (with HDR on, the duplication's description
+            says 16 bit float, but the frames come as 8 bit BGRA: a copy
+            between formats silently does nothing)."""
+            if fmt == self.format:
+                return
+            if fmt not in FORMATS_8BIT:
+                raise CaptureError(f"screen format {fmt} not supported")
+            _release(self.staging)
+            self.format = None
+            tex = D3D11_TEXTURE2D_DESC(PATCH_W * len(self.rects), PATCH_H, 1, 1, fmt, 1, 0,
                                        D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0)
             hr = _com(self.device, 5, ctypes.byref(tex), ctypes.c_void_p(), ctypes.byref(self.staging))
             if hr < 0:
                 raise CaptureError(f"no texture ({_hr(hr):#x})")
+            self.format = fmt
 
         def reopen(self):
             self._duplicate()
@@ -675,6 +734,9 @@ if ctypes is not None and sys.platform == "win32":  # pragma: no cover - Windows
                 if _com(res, 0, ctypes.byref(IID_ID3D11Texture2D), ctypes.byref(tex)) < 0:
                     return None
                 try:
+                    desc = D3D11_TEXTURE2D_DESC()
+                    _com(tex, 10, ctypes.byref(desc), restype=None)
+                    self._staging(desc.Format)
                     for i, (x, y) in enumerate(self.rects):
                         box = D3D11_BOX(x, y, 0, x + PATCH_W, y + PATCH_H, 1)
                         _com(self.context, 46, self.staging, ctypes.c_uint(0),
@@ -852,11 +914,7 @@ class Capture:
                 if got is None:
                     continue
                 t, green, pitch = got
-                rows, cols = [], []
-                for i in range(len(grab.rects)):
-                    r, c = profiles(green, pitch, i * PATCH_W)
-                    rows.append(r)
-                    cols.append(c)
+                rows, cols = profiles(green, pitch, len(grab.rects))
                 self.add(t, rows, cols)
         except Exception as exc:
             self.error = f"screen capture stopped: {exc}"

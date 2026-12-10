@@ -33,11 +33,10 @@ def report(cap, seconds, t_start):
     print(f"last frame time vs now: {(time.perf_counter() - ts[-1]) * 1000:.0f} ms ago")
     black = sum(1 for f in frames if all(not any(r) for r in f[1]))
     print(f"black frames: {black}")
+    g = bytes(random.getrandbits(8) for _ in range(screen.PATCH_W * 6 * screen.PATCH_H))
     t0 = time.perf_counter()
     for _ in range(50):
-        g = bytes(random.getrandbits(8) for _ in range(screen.PATCH_W * 6 * screen.PATCH_H))
-        for i in range(6):
-            screen.profiles(g, screen.PATCH_W * 6, i * screen.PATCH_W)
+        screen.profiles(g, screen.PATCH_W * 6, 6)
     print(f"profiles per frame: {(time.perf_counter() - t0) / 50 * 1000:.2f} ms")
     t0 = time.perf_counter()
     pos, _brk = screen.track(frames)
