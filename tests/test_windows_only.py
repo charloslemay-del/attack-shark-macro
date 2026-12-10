@@ -29,6 +29,19 @@ class RealWindowsTest(unittest.TestCase):
         self.assertTrue(exes, "no windows found")
         self.assertTrue(all(e.endswith(".exe") and e == e.lower() for e in exes), exes)
 
+    def test_thread_priority_is_raised(self):
+        import threading
+        got = []
+
+        def body():
+            got.append(m.raise_thread_priority())
+            got.append(m.kernel32.GetThreadPriority(m.kernel32.GetCurrentThread()))
+
+        th = threading.Thread(target=body)
+        th.start()
+        th.join()
+        self.assertEqual(got, [True, m.THREAD_PRIORITY_TIME_CRITICAL])
+
     def test_foreground_exe(self):
         exe = m.foreground_exe()
         self.assertIsInstance(exe, str)

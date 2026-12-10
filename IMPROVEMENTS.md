@@ -94,6 +94,44 @@ real mouse or keyboard.
   1000 ticks take ~1.4 ms, so redrawing on every slider move is fine.
   Window is 20 px taller; the two footer hint lines became one.
 
+## Pull timing optimized (owner asked)
+- **Found:** `tests/bench_pull.py` runs the real loop (or, with `--app`, the
+  whole hidden window) against fake buttons held 397 ms, released 113 ms, at
+  the owner's 11.5 / 50 ms profile (230 px/s), and records when every pixel
+  goes out. The old loop woke ~655 times a second, cut fractions off (so the
+  cursor trailed the ideal path by ~1 px), and when a game kept every core
+  busy the pull thread could starve: in one run pixels came up to 55 ms late
+  and 5% of the distance was lost.
+- **Kept (each measured better on the owner's PC):**
+  1. Round to the nearest pixel instead of cutting the fraction off.
+  2. Sleep until the next pixel is due instead of waking every tick, but
+     never longer than 5 ms, so hotkeys still work during slow pulls. Armed,
+     the buttons are checked every 1 ms (15 ms in standby), so a pull starts
+     fast.
+  3. The pull thread runs at time-critical priority. It sleeps between moves
+     and uses ~2% of one core, so games lose nothing.
+- **Tried and reverted (no measurable gain):** opting out of Windows power
+  throttling; running the window's thread at 'highest' priority.
+- **Measured on the owner's PC** (Ryzen 5 3600X, Windows 11, Python 3.14.7,
+  `py tests\bench_pull.py --app`, whole window running):
+
+  | | Before (main) | After |
+  |---|---|---|
+  | First pixel after pressing (best possible 2.2 ms) | 6.7 ms | 3.3 ms |
+  | Pixel lateness, average / worst | 4.7 / 8.3 ms | 1.1 / 2.4 ms |
+  | Distance from the ideal path, average / worst | 1.08 / 2.38 px | 0.33 / 1.03 px |
+  | Wake-ups per second while pulling | 655 | 232 |
+  | CPU, % of one core | 4.3% | 2.4% |
+  | Every core busy: lateness average / worst | 4.7 / 8.5 ms | 1.3 / 3.2 ms |
+
+  Every-core-busy runs of the loop alone: before, 1 of 2 runs fell apart
+  (55 ms late, 95% speed); with only changes 1 and 2, both runs did (up to
+  127 ms); with 3 added, every run stayed at ~1.2 ms and 99.7% speed.
+- **Where the floor is:** the ~1.1 ms left is ~0.5 ms to notice the press
+  (1 ms checks) plus ~0.3 ms that Windows adds to each sleep. Going lower
+  means busy-waiting, which burns a whole core. Not worth it: a 1000 Hz mouse
+  reports every 1 ms and one frame at 240 fps is 4.2 ms.
+
 ## Ideas for next cycles (ranked)
 1. Speeds above ~1000 px/s fall short when Windows wakes the thread late
    (3 px per-move cap). Fixing it means loosening the safety cap. Owner's call.
