@@ -39,6 +39,13 @@ X_MIN, X_MAX = -10.0, 10.0
 FADE_MIN, FADE_MAX, FADE_STEP = 0.0, 2000.0, 50.0
 LATE_MIN, LATE_MAX, LATE_STEP = 0.0, 200.0, 5.0
 RAMP_MS = 100.0
+# Spray: no pull for the first `delay_ms` after you start firing, and none
+# after `limit_ms` (0 = no limit), e.g. about when the magazine is empty.
+DELAY_MIN, DELAY_MAX, DELAY_STEP = 0.0, 500.0, 10.0
+LIMIT_MIN, LIMIT_MAX, LIMIT_STEP = 0.0, 5000.0, 100.0
+# Multipliers for every profile: sensitivity, and one per scope zoom.
+MULT_MIN, MULT_MAX, MULT_STEP = 0.25, 4.0, 0.05
+SCOPES = ("1x", "2x", "3x", "4x", "6x")
 PULL_STEP = 0.25
 MS_STEP = 10.0
 VK_F4 = 0x73
@@ -73,6 +80,14 @@ def curve_scale(t_ms, fade_ms, late_pct):
     if t_ms >= fade_ms + RAMP_MS:
         return late
     return 1.0 + (late - 1.0) * (t_ms - fade_ms) / RAMP_MS
+
+
+def spray_scale(t_ms, delay_ms, fade_ms, late_pct, limit_ms):
+    """Pull factor `t_ms` after you started firing: 0 during the start
+    delay and after the limit (if any), otherwise the curve."""
+    if t_ms < delay_ms or (limit_ms > 0 and t_ms >= limit_ms):
+        return 0.0
+    return curve_scale(t_ms, fade_ms, late_pct)
 
 
 def pull_tick(acc_x, acc_y, pull_x, pull_y, step_ms, dt_ms):
@@ -129,7 +144,7 @@ def pull_sleep(wait_s):
 
 
 def pull_path(pull_x, pull_y, step_ms, seconds=1.0, tick_ms=1.0, fade_ms=0.0,
-              late_pct=100.0):
+              late_pct=100.0, delay_ms=0.0, limit_ms=0.0, mult=1.0):
     """Where the cursor goes during a pull of `seconds`, one point per tick,
     starting at (0, 0). Jitter is left out (it is random)."""
     x = y = 0
@@ -138,7 +153,7 @@ def pull_path(pull_x, pull_y, step_ms, seconds=1.0, tick_ms=1.0, fade_ms=0.0,
     points = [(0, 0)]
     for _ in range(int(round(seconds * 1000.0 / tick_ms))):
         t += tick_ms
-        k = curve_scale(t, fade_ms, late_pct)
+        k = mult * spray_scale(t, delay_ms, fade_ms, late_pct, limit_ms)
         dx, dy, acc_x, acc_y = pull_tick(acc_x, acc_y, pull_x * k, pull_y * k, step_ms,
                                          tick_ms)
         x += dx
@@ -147,14 +162,17 @@ def pull_path(pull_x, pull_y, step_ms, seconds=1.0, tick_ms=1.0, fade_ms=0.0,
     return points
 
 
-def preview_seconds(fade_ms):
-    """Long enough to show the whole curve: 1 s, or 0.5 s past the ramp."""
-    if fade_ms <= 0:
+def preview_seconds(fade_ms, limit_ms=0.0):
+    """Long enough to show the whole spray: 1 s, or 0.5 s past the end of
+    the curve's ramp or the spray limit, whichever is later."""
+    end = max(fade_ms + RAMP_MS if fade_ms > 0 else 0.0, limit_ms)
+    if end <= 0:
         return 1.0
-    return max(1.0, math.ceil((fade_ms + RAMP_MS) / 100.0) / 10.0 + 0.5)
+    return max(1.0, math.ceil(end / 100.0) / 10.0 + 0.5)
 
 
-FIELDS = ("pull_x", "pull_y", "step_ms", "jitter", "fade_ms", "late_pct")
+FIELDS = ("pull_x", "pull_y", "step_ms", "jitter", "fade_ms", "late_pct", "delay_ms",
+          "limit_ms")
 MAX_PROFILES = 5
 
 # ---------------------------------------------------------------- hotkeys
@@ -171,8 +189,13 @@ ACTIONS = (
     ("x_right", "Horizontal right", m.VK_F10),
     ("slower", "Slower (interval +10 ms)", m.VK_F11),
     ("faster", "Faster (interval -10 ms)", m.VK_F12),
+    ("scope", "Next scope (with Shift: back)", 0x72),  # F3
 )
 DEFAULT_KEYS = {a: vk for a, _, vk in ACTIONS}
+# Hotkeys added after settings.json had hotkeys. If an older file already
+# uses one's default key, it gets the first of SPARE_KEYS that is free.
+NEWER_ACTIONS = ("scope",)
+SPARE_KEYS = (0x72, 0x71, 0x70, 0x2D, 0x24, 0x21, 0x23, 0x22, 0x13)
 LOCK_KEYS = (m.VK_CAPITAL, 0x90, 0x91)  # Caps, Num, Scroll Lock: armed while the light is on
 VK_ESCAPE = 0x1B
 # Keys that can't be hotkeys: left/right mouse (they pull), Shift/Ctrl/Alt
@@ -227,6 +250,11 @@ class Settings:
         self.profiles = {}
         self.links = {}          # profile name -> game exe ("game.exe"), for auto switch
         self.keys = dict(DEFAULT_KEYS)
+        # For every profile: sensitivity multiplier, scope in use, and the
+        # pull multiplier for each scope.
+        self.sens = 1.0
+        self.scope = 0
+        self.scope_mult = [1.0] * len(SCOPES)
         # Choosing a new key: the window sets `capturing` to an action, the
         # macro thread puts the next key pressed in `captured`.
         self.capturing = None
@@ -255,6 +283,8 @@ class Settings:
         self.jitter = False
         self.fade_ms = 0.0     # 0 = no curve
         self.late_pct = 100.0
+        self.delay_ms = 0.0    # 0 = pull right away
+        self.limit_ms = 0.0    # 0 = no limit
 
     def _snapshot(self):
         return {k: getattr(self, k) for k in FIELDS}
@@ -266,6 +296,8 @@ class Settings:
         self.jitter = bool(data.get("jitter", self.jitter))
         self.fade_ms = float(data.get("fade_ms", self.fade_ms))
         self.late_pct = float(data.get("late_pct", self.late_pct))
+        self.delay_ms = float(data.get("delay_ms", self.delay_ms))
+        self.limit_ms = float(data.get("limit_ms", self.limit_ms))
         self._clamp_all()
 
     def _clamp_all(self):
@@ -274,6 +306,8 @@ class Settings:
         self.step_ms = round(_clamp(self.step_ms, m.MIN_STEP_MS, m.MAX_STEP_MS), 0)
         self.fade_ms = round(_clamp(self.fade_ms, FADE_MIN, FADE_MAX), 0)
         self.late_pct = round(_clamp(self.late_pct, LATE_MIN, LATE_MAX), 0)
+        self.delay_ms = round(_clamp(self.delay_ms, DELAY_MIN, DELAY_MAX), 0)
+        self.limit_ms = round(_clamp(self.limit_ms, LIMIT_MIN, LIMIT_MAX), 0)
 
     def bump(self):
         self.version += 1
@@ -373,6 +407,29 @@ class Settings:
         self.bump()
         return True
 
+    # --- multipliers for every profile
+    def mult(self):
+        """Sensitivity x the scope in use: what every pull is scaled by."""
+        return self.sens * self.scope_mult[self.scope]
+
+    def set_sens(self, v):
+        self.sens = round(_clamp(float(v), MULT_MIN, MULT_MAX), 2)
+        self.bump()
+
+    def set_scope_mult(self, i, v):
+        self.scope_mult[i] = round(_clamp(float(v), MULT_MIN, MULT_MAX), 2)
+        self.bump()
+
+    def next_scope(self, step=1):
+        self.scope = (self.scope + step) % len(SCOPES)
+        self.bump()
+
+    @staticmethod
+    def _clean_mult(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            return 1.0
+        return round(_clamp(float(v), MULT_MIN, MULT_MAX), 2)
+
     def reset_keys(self):
         self.keys = dict(DEFAULT_KEYS)
         self.bump()
@@ -389,6 +446,16 @@ class Settings:
                         or not 0x03 <= vk <= 0xFE):
                     return dict(DEFAULT_KEYS)
                 keys[action] = vk
+        # A hotkey the file doesn't have yet (added in a newer version) gets
+        # a free key, so the saved ones are kept.
+        for action in NEWER_ACTIONS:
+            if action not in data:
+                taken = {vk for a, vk in keys.items() if a != action}
+                if keys[action] in taken:
+                    free = [vk for vk in SPARE_KEYS if vk not in taken]
+                    if not free:
+                        return dict(DEFAULT_KEYS)
+                    keys[action] = free[0]
         if len(set(keys.values())) != len(keys):
             return dict(DEFAULT_KEYS)
         return keys
@@ -434,7 +501,7 @@ class Settings:
         """
         data = dict(data)
         vals = {"pull_x": 0.0, "pull_y": m.DEFAULT_PULL_Y, "step_ms": m.DEFAULT_STEP_MS,
-                "fade_ms": 0.0, "late_pct": 100.0}
+                "fade_ms": 0.0, "late_pct": 100.0, "delay_ms": 0.0, "limit_ms": 0.0}
         for k in vals:
             if k in data:
                 vals[k] = float(data[k])
@@ -449,6 +516,8 @@ class Settings:
             "jitter": bool(data.get("jitter", False)),
             "fade_ms": round(_clamp(vals["fade_ms"], FADE_MIN, FADE_MAX), 0),
             "late_pct": round(_clamp(vals["late_pct"], LATE_MIN, LATE_MAX), 0),
+            "delay_ms": round(_clamp(vals["delay_ms"], DELAY_MIN, DELAY_MAX), 0),
+            "limit_ms": round(_clamp(vals["limit_ms"], LIMIT_MIN, LIMIT_MAX), 0),
         }
 
     def load(self):
@@ -482,6 +551,13 @@ class Settings:
         if isinstance(data, dict):
             self.tray = bool(data.get("tray", True))
         self.keys = self._clean_keys(data.get("keys") if isinstance(data, dict) else None)
+        if isinstance(data, dict):
+            self.sens = self._clean_mult(data.get("sens", 1.0))
+            scopes = data.get("scopes")
+            scopes = scopes if isinstance(scopes, dict) else {}
+            self.scope_mult = [self._clean_mult(scopes.get(n, 1.0)) for n in SCOPES]
+            scope = data.get("scope")
+            self.scope = SCOPES.index(scope) if scope in SCOPES else 0
         self.links = {}
         links = data.get("links") if isinstance(data, dict) else None
         if isinstance(links, dict):
@@ -508,7 +584,9 @@ class Settings:
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"active": self.active, "on_top": self.on_top, "hud": self.hud,
-                           "tray": self.tray,
+                           "tray": self.tray, "sens": self.sens,
+                           "scope": SCOPES[self.scope],
+                           "scopes": dict(zip(SCOPES, self.scope_mult)),
                            "profiles": self.profiles, "links": self.links,
                            "keys": self.keys}, f, indent=2)
             os.replace(tmp, SETTINGS_PATH)
@@ -572,6 +650,9 @@ class MacroWorker(threading.Thread):
         elif action in ("x_left", "x_right"):
             s.set(pull_x=s.pull_x + (PULL_STEP if action == "x_right" else -PULL_STEP))
             s.say(f"Horizontal  {_lr(s.pull_x)}")
+        elif action == "scope":
+            s.next_scope(-1 if m.is_pressed(VK_SHIFT) else 1)
+            s.say(f"Scope {SCOPES[s.scope]}  \u00b7  x{s.scope_mult[s.scope]:.2f}")
         elif action in ("slower", "faster"):
             s.set(step_ms=s.step_ms + (MS_STEP if action == "slower" else -MS_STEP))
             s.say(f"Interval  {s.step_ms:.0f} ms")
@@ -651,8 +732,9 @@ class MacroWorker(threading.Thread):
 
             step = self.s.step_ms
             pull_ms += dt_ms
-            k = curve_scale(pull_ms, self.s.fade_ms, self.s.late_pct)
-            pull_x, pull_y = self.s.pull_x * k, self.s.pull_y * k
+            s = self.s
+            k = s.mult() * spray_scale(pull_ms, s.delay_ms, s.fade_ms, s.late_pct, s.limit_ms)
+            pull_x, pull_y = s.pull_x * k, s.pull_y * k
             sx, sy, acc_x, acc_y = pull_tick(acc_x, acc_y, pull_x, pull_y, step, dt_ms)
 
             if self.s.jitter:
@@ -677,8 +759,10 @@ class MacroWorker(threading.Thread):
             elif self.error.startswith("Macro error"):
                 self.error = ""
             wait = next_pixel_wait(acc_x, acc_y, pull_x, pull_y, step)
-            if k != curve_scale(pull_ms + wait, self.s.fade_ms, self.s.late_pct):
-                wait = min(wait, MIN_PULL_WAIT_S * 1000.0)  # curve changing: look often
+            later = s.mult() * spray_scale(pull_ms + wait, s.delay_ms, s.fade_ms,
+                                           s.late_pct, s.limit_ms)
+            if later != k:  # the spray changes before then: look often
+                wait = min(wait, MIN_PULL_WAIT_S * 1000.0)
             time.sleep(pull_sleep(wait / 1000.0))
 
     def _poll_keys(self, down, held):
@@ -1026,30 +1110,34 @@ class App:
         self.preview_box = (x2 - 20 - 150, sy2 - 76, x2 - 20, sy2 - 14)
         round_rect(c, *self.preview_box, 10, fill="#f6f7fb", outline=CARD_EDGE)
 
-        # ---- recoil curve card
+        # ---- spray card: start delay, curve, limit (two columns)
         cy1 = sy2 + 16
         cy2 = cy1 + 146
         card(c, x1, cy1, x2, cy2)
-        c.create_text(x1 + 20, cy1 + 18, text="Recoil curve", anchor="nw", fill=TEXT,
+        c.create_text(x1 + 20, cy1 + 18, text="Spray", anchor="nw", fill=TEXT,
                       font=(FONT, 12, "bold"))
-        c.create_text(x2 - 20, cy1 + 21, text="change the pull during a spray", anchor="ne",
-                      fill=MUTED, font=(FONT, 8))
-        curve_rows = [
+        c.create_text(x2 - 20, cy1 + 21, text="how the pull changes while you fire",
+                      anchor="ne", fill=MUTED, font=(FONT, 8))
+        spray = [
+            ("Start delay", DELAY_MIN, DELAY_MAX, DELAY_STEP, self._on_delay),
+            ("Stop after", LIMIT_MIN, LIMIT_MAX, LIMIT_STEP, self._on_limit),
             ("Change after", FADE_MIN, FADE_MAX, FADE_STEP, self._on_fade),
             ("Then pull at", LATE_MIN, LATE_MAX, LATE_STEP, self._on_late),
         ]
-        ry = cy1 + 54
-        for j, (label, lo, hi, res, cmd) in enumerate(curve_rows):
+        mid = (x1 + x2) / 2
+        cols = ((x1 + 20, mid - 10), (mid + 10, x2 - 20))
+        for j, (label, lo, hi, res, cmd) in enumerate(spray):
             i = len(self.values)
-            c.create_text(x1 + 20, ry, text=label, anchor="w", fill=TEXT, font=(FONT, 10))
-            self.values.append(c.create_text(x2 - 20, ry, text="", anchor="e", fill=ACCENT,
-                                             font=(FONT, 11, "bold"), tags=f"val{i}"))
+            lx, rx = cols[j % 2]
+            ry = cy1 + 54 + 52 * (j // 2)
+            c.create_text(lx, ry, text=label, anchor="w", fill=TEXT, font=(FONT, 10))
+            self.values.append(c.create_text(rx, ry, text="", anchor="e", fill=ACCENT,
+                                             font=(FONT, 10, "bold"), tags=f"val{i}"))
             c.tag_bind(f"val{i}", "<Double-Button-1>",
                        lambda e, i=i, lab=label, lo=lo, hi=hi, cmd=cmd: self._type_value(i, lab, lo, hi, cmd))
             c.tag_bind(f"val{i}", "<Enter>", lambda e: c.config(cursor="xterm"))
             c.tag_bind(f"val{i}", "<Leave>", lambda e: c.config(cursor=""))
-            self.sliders.append(Slider(c, x1 + 28, ry + 24, (x2 - x1) - 56, lo, hi, res, cmd))
-            ry += 52
+            self.sliders.append(Slider(c, lx + 8, ry + 24, (rx - lx) - 16, lo, hi, res, cmd))
 
         # ---- bottom row: jitter + reset
         by1, by2 = cy2 + 16, cy2 + 16 + 74
@@ -1244,8 +1332,7 @@ class App:
             self.s.use(names[index])
 
     def _type_value(self, i, label, lo, hi, cmd):
-        cur = (self.s.pull_y, self.s.pull_x, self.s.step_ms, self.s.fade_ms,
-               self.s.late_pct)[i]
+        cur = self._slider_values()[i]
         v = simpledialog.askfloat(label, f"{label} ({lo:g} to {hi:g}):", initialvalue=cur,
                                   minvalue=lo, maxvalue=hi, parent=self.root)
         if v is not None:
@@ -1264,6 +1351,16 @@ class App:
 
     def _on_ms(self, v):
         self.s.set(step_ms=v)
+
+    def _slider_values(self):
+        s = self.s
+        return (s.pull_y, s.pull_x, s.step_ms, s.delay_ms, s.limit_ms, s.fade_ms, s.late_pct)
+
+    def _on_delay(self, v):
+        self.s.set(delay_ms=v)
+
+    def _on_limit(self, v):
+        self.s.set(limit_ms=v)
 
     def _on_fade(self, v):
         self.s.set(fade_ms=v)
@@ -1285,10 +1382,11 @@ class App:
         c, s = self.c, self.s
         c.delete("preview")
         bx1, by1, bx2, by2 = self.preview_box
-        secs = preview_seconds(s.fade_ms)
+        secs = preview_seconds(s.fade_ms, s.limit_ms)
         c.itemconfig(self.preview_title, text=f"Preview  \u00b7  {secs:g} s pull")
         pts = pull_path(s.pull_x, s.pull_y, s.step_ms, seconds=secs, fade_ms=s.fade_ms,
-                        late_pct=s.late_pct)
+                        late_pct=s.late_pct, delay_ms=s.delay_ms, limit_ms=s.limit_ms,
+                        mult=s.mult())
         xs = [p[0] for p in pts]
         ys = [p[1] for p in pts]
         w, h = max(xs) - min(xs), max(ys) - min(ys)
@@ -1311,7 +1409,8 @@ class App:
             line.extend(at(p))
         line.extend(at(pts[-1]))
         c.create_line(*line, fill=ACCENT, width=2, capstyle="round", tags="preview")
-        for p in pts[100:-1:100]:
+        every = 100 if secs <= 2 else 500
+        for p in pts[every:-1:every]:
             x, y = at(p)
             c.create_oval(x - 2, y - 2, x + 2, y + 2, fill=ACCENT, outline="", tags="preview")
         x, y = at(pts[0])
@@ -1374,14 +1473,50 @@ class App:
         self.settings_row = len(ACTIONS) + 2
         tk.Button(d, text="Reset hotkeys", command=self.s.reset_keys).grid(
             row=self.settings_row, column=0, sticky="w", pady=(10, 0))
+        row = self.settings_row + 1
+        tk.Label(d, text="Aim", bg=CARD, fg=TEXT, font=(FONT, 12, "bold")).grid(
+            row=row, column=0, columnspan=2, sticky="w", pady=(16, 0))
+        tk.Label(d, text="These scale the pull of every profile. Changed your in-game\n"
+                         "sensitivity to half? Set the multiplier to 2. Scopes: the pull\n"
+                         "for each zoom, switched with the scope hotkey.",
+                 bg=CARD, fg=MUTED, font=(FONT, 8), justify="left").grid(
+            row=row + 1, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        self.mult_boxes = []
+        entries = [("Sensitivity multiplier", lambda: self.s.sens, self.s.set_sens)]
+        for i, name in enumerate(SCOPES):
+            entries.append((f"Scope {name}", lambda i=i: self.s.scope_mult[i],
+                            lambda v, i=i: self.s.set_scope_mult(i, v)))
+        for k, (label, get, put) in enumerate(entries):
+            tk.Label(d, text=label, bg=CARD, fg=TEXT, font=(FONT, 10)).grid(
+                row=row + 2 + k, column=0, sticky="w", pady=2)
+            var = tk.StringVar(value=f"{get():.2f}")
+            box = tk.Spinbox(d, from_=MULT_MIN, to=MULT_MAX, increment=MULT_STEP, width=8,
+                             textvariable=var, font=(FONT, 10), justify="right",
+                             format="%.2f")
+            box.grid(row=row + 2 + k, column=1, sticky="e", padx=(16, 0), pady=2)
+            apply = lambda e=None, var=var, get=get, put=put: self._apply_mult(var, get, put)
+            box.config(command=apply)
+            box.bind("<Return>", apply)
+            box.bind("<FocusOut>", apply)
+            self.mult_boxes.append((var, get))
+        row += 2 + len(entries)
         tk.Label(d, text="Window", bg=CARD, fg=TEXT, font=(FONT, 12, "bold")).grid(
-            row=self.settings_row + 1, column=0, columnspan=2, sticky="w", pady=(16, 4))
+            row=row, column=0, columnspan=2, sticky="w", pady=(16, 4))
         self.tray_var = tk.BooleanVar(value=self.s.tray)
         tk.Checkbutton(d, text="Minimize to the system tray (click the tray icon to bring it back)",
                        variable=self.tray_var, command=self._on_tray_option, bg=CARD,
                        activebackground=CARD, font=(FONT, 9)).grid(
-            row=self.settings_row + 2, column=0, columnspan=2, sticky="w")
+            row=row + 1, column=0, columnspan=2, sticky="w")
         self._refresh_settings()
+
+    def _apply_mult(self, var, get, put):
+        """A multiplier typed or stepped in Settings: keep it in range, or
+        put the old value back if it isn't a number."""
+        try:
+            put(float(var.get()))
+        except ValueError:
+            pass
+        var.set(f"{get():.2f}")
 
     # --- system tray
     def _start_tray(self):
@@ -1478,15 +1613,16 @@ class App:
         s, c, w = self.s, self.c, self.worker
         if s.version != self.seen_version:
             self.seen_version = s.version
-            for sl, v in zip(self.sliders, (s.pull_y, s.pull_x, s.step_ms, s.fade_ms,
-                                            s.late_pct)):
+            for sl, v in zip(self.sliders, self._slider_values()):
                 sl.set(v)
             c.itemconfig(self.values[0], text=f"{s.pull_y:.2f}")
             c.itemconfig(self.values[1], text=_lr(s.pull_x))
             c.itemconfig(self.values[2], text=f"{s.step_ms:.0f} ms")
-            c.itemconfig(self.values[3], text=f"{s.fade_ms:.0f} ms" if s.fade_ms else "off")
-            c.itemconfig(self.values[4], text=f"{s.late_pct:.0f}%")
-            per_s = 1000.0 / s.step_ms
+            c.itemconfig(self.values[3], text=f"{s.delay_ms:.0f} ms" if s.delay_ms else "none")
+            c.itemconfig(self.values[4], text=f"{s.limit_ms:.0f} ms" if s.limit_ms else "off")
+            c.itemconfig(self.values[5], text=f"{s.fade_ms:.0f} ms" if s.fade_ms else "off")
+            c.itemconfig(self.values[6], text=f"{s.late_pct:.0f}%")
+            per_s = 1000.0 / s.step_ms * s.mult()
             c.itemconfig(self.rate, text=f"About {s.pull_y * per_s:.1f} px/s down\n"
                                          f"{_lr_rate(s.pull_x * per_s)}")
             self._draw_preview()
@@ -1496,7 +1632,8 @@ class App:
             if key != self.chip_key:
                 self.chip_key = key
                 self._draw_chips()
-            c.itemconfig(self.hero_label, text=f"STATUS  \u00b7  {s.active.upper()}")
+            c.itemconfig(self.hero_label, text=f"STATUS  \u00b7  {s.active.upper()}  \u00b7  "
+                                               f"SCOPE {SCOPES[s.scope]}")
             c.itemconfig(self.pin_bg, fill=ACCENT if s.on_top else TRACK)
             c.itemconfig(self.pin_txt, fill="white" if s.on_top else MUTED)
             c.itemconfig(self.hud_bg, fill=ACCENT if s.hud else TRACK)

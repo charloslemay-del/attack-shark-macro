@@ -143,8 +143,22 @@ real mouse or keyboard.
   restarts on every pull (checked it fails if the reset is removed),
   settings round trip, clamping, junk values. Window is 162 px taller.
 
+## Start delay, spray limit, sensitivity and scopes (owner picked 1, 2, 3, 5)
+- From a second look at other scripts (Soldier76 and others). Skipped on
+  purpose: rapid fire, auto loot, "humanize" (anti-cheat evasion).
+- Per profile: *Start delay* (0-500 ms) and *Stop after* (0 = off, up to
+  5 s), folded with the curve into `spray_scale()`. For every profile:
+  sensitivity multiplier and one multiplier per scope (1x-6x), cycled with
+  F3 / Shift+F3; `Settings.mult()` is what every pull is scaled by. The
+  loop and the preview use the same functions, so the preview stays exact.
+- Old settings.json files load with everything off and x1. If an older file
+  already uses F3, the scope hotkey takes the next free spare key instead of
+  resetting all hotkeys.
+- 18 tests (checked the loop/preview one fails if the loop ignores the
+  multiplier). The curve card became a two-column "Spray" card, so the
+  window kept its height.
+
 ## Ideas for next cycles (ranked)
-1. Start delay and a global sensitivity multiplier (from other recoil
-   scripts; offered to the owner).
+1. Crouch multiplier (offered, not picked yet); hip-fire mode.
 2. Speeds above ~1000 px/s fall short when Windows wakes the thread late
    (3 px per-move cap). Fixing it means loosening the safety cap. Owner's call.

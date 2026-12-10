@@ -30,6 +30,7 @@ These are the defaults. To change any of them (the arm key too), click **⚙ Set
 | **F7 / F8** | Vertical pull weaker / stronger (0.25 steps, 0 to 10) |
 | **F9 / F10** | Horizontal pull left / right (0.25 steps, -10 to 10) |
 | **F11 / F12** | Pull slower / faster (step interval +/- 10 ms, 10 to 1000 ms) |
+| **F3 / Shift+F3** | Next / previous scope (1x, 2x, 3x, 4x, 6x), each with its own pull multiplier |
 
 Defaults: horizontal 0, vertical 0.5, step = 100 ms (about 5 px per second down), jitter off. Each move is capped at 3 px for safety.
 
@@ -37,7 +38,12 @@ Defaults: horizontal 0, vertical 0.5, step = 100 ms (about 5 px per second down)
 
 - **Profiles**: one set of values per game. Click to switch, `+` to add, right-click to rename/delete, F4 / Shift+F4 or Ctrl+1-5 to switch. Everything is saved to `settings.json` automatically.
 - **Preview**: the box under the sliders draws where the cursor goes during one second of pulling with the current values (dots every 100 ms, distance in the corner). It uses the same math as the macro, so it updates live and is exact (jitter left out).
-- **Recoil curve**: most guns kick hardest at the start of a spray, then settle. *Change after* sets when the pull changes (off = a flat pull the whole time) and *Then pull at* sets how strong it is from then on, as a percentage of the sliders above (40% = weaker, 150% = stronger). The change is smoothed over 100 ms and starts over each time you fire. Saved per profile, and the preview shows it.
+- **Spray** card (saved per profile, all shown in the preview):
+  - *Start delay*: no pull for the first few ms after you fire, since most guns don't kick until the second shot.
+  - *Stop after*: stop pulling after this long (off = never), about when the magazine runs out, so holding the buttons doesn't drag your aim into the floor.
+  - *Change after* / *Then pull at*: the recoil curve. Most guns kick hardest at the start of a spray, then settle. *Change after* sets when the pull changes (off = flat) and *Then pull at* how strong it is from then on, as a percentage of the sliders (40% = weaker, 150% = stronger). Smoothed over 100 ms.
+  - All of these start over each time you fire.
+- **Aim** (Settings window, for every profile): a *sensitivity multiplier* (changed your in-game sens to half? set 2) and a pull multiplier per *scope*. Switch scopes with F3; the current one shows in the status card.
 - **Auto switch**: right-click a profile, **Link to a game…**, and pick the game (start it first) or type its .exe name. When that game comes to the front, the profile switches by itself (green dot on the chip). F4 still works inside the game.
 - **Tray**: minimizing hides the window to the system tray (next to the clock). Click the tray icon to bring it back; right-click it to switch the macro on/off or quit. Turn this off in **⚙ Settings**.
 - **HUD** pill: when a hotkey changes something in game, the new value shows briefly at the top of the screen (windowed/borderless games only; it never takes focus).
