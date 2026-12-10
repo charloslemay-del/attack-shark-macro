@@ -7,7 +7,12 @@ screen moves. The buttons are "held" for 397 ms and "released" for
 113 ms, over and over; every press is one sample.
 
     py tests\\bench_pull.py               (idle, then with every CPU core busy)
-    py tests\\bench_pull.py --seconds 3 --no-load
+    py tests\\bench_pull.py --seconds 3 --only idle
+    py tests\\bench_pull.py --app --seconds 60 --only load
+
+--app runs the whole window (hidden, no tray icon, no HUD) instead of the
+macro thread alone, so the window's own timer and threads are measured
+too. It uses a temporary settings file, never the real one.
 
 Meant for Windows. It also runs elsewhere (Windows calls stubbed), which
 is only good for checking the script itself.
@@ -28,8 +33,10 @@ import argparse
 import json
 import multiprocessing
 import os
+import shutil
 import statistics
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -70,7 +77,7 @@ def _pct(values, p):
     return values[min(len(values) - 1, int(round(p / 100.0 * (len(values) - 1))))]
 
 
-def run_condition(seconds, load):
+def run_condition(seconds, load, app_mode=False):
     import tkinter as tk
     import winstub  # noqa: F401  (does nothing on Windows)
     import macro as m
@@ -85,15 +92,13 @@ def run_condition(seconds, load):
             p.start()
         time.sleep(1.0)  # let them get going
 
-    s = ui.Settings()
-    s.set(pull_x=0.0, pull_y=PULL_Y, step_ms=STEP_MS, jitter=False)
     rec = SleepRecorder()
     moves = []
-    t0 = time.perf_counter() + START_DELAY
+    clock = {"t0": float("inf")}  # set once everything is running
     real_pressed = m.is_pressed
 
     def held():
-        t = time.perf_counter() - t0
+        t = time.perf_counter() - clock["t0"]
         return t >= 0 and (t % CYCLE_S) >= RELEASE_S
 
     def is_pressed(vk):
@@ -103,26 +108,46 @@ def run_condition(seconds, load):
     def move_rel(dx, dy):
         moves.append((time.perf_counter(), dx, dy))
 
-    saved = (ui.time, m.is_pressed, m.is_toggled, m.move_rel)
+    saved = (ui.time, m.is_pressed, m.is_toggled, m.move_rel, ui.SETTINGS_PATH)
     ui.time, m.is_pressed, m.move_rel = rec, is_pressed, move_rel
     m.is_toggled = lambda vk: True  # armed
+    tmp = tempfile.mkdtemp()
     try:
         root = tk.Tk()
+        if app_mode:
+            ui.SETTINGS_PATH = os.path.join(tmp, "settings.json")
+            with open(ui.SETTINGS_PATH, "w", encoding="utf-8") as f:
+                json.dump({"active": "Bench", "hud": False, "tray": False, "profiles": {
+                    "Bench": {"pull_x": 0.0, "pull_y": PULL_Y, "step_ms": STEP_MS,
+                              "jitter": False}}}, f)
+            app = ui.App(root)  # starts its own macro thread
+            worker = app.worker
+        else:
+            s = ui.Settings()
+            s.set(pull_x=0.0, pull_y=PULL_Y, step_ms=STEP_MS, jitter=False)
+            worker = ui.MacroWorker(s)
+            worker.start()
         root.withdraw()  # like the app hidden in the tray / behind the game
-        worker = ui.MacroWorker(s)
+        root.update()
+        clock["t0"] = time.perf_counter() + START_DELAY
         c0, w0 = time.process_time(), time.perf_counter()
-        worker.start()
         root.after(int((START_DELAY + seconds) * 1000), root.quit)
         root.mainloop()
-        worker.stop_event.set()
-        worker.join(2.0)
         cpu = (time.process_time() - c0) / (time.perf_counter() - w0)
-        root.destroy()
+        if app_mode:
+            for pending in root.tk.splitlist(root.tk.call("after", "info")):
+                root.after_cancel(pending)  # the window's timer, so it can't fire later
+            app.close()  # stops the thread, saves to the temporary file
+        else:
+            worker.stop_event.set()
+            worker.join(2.0)
+            root.destroy()
     finally:
-        ui.time, m.is_pressed, m.is_toggled, m.move_rel = saved
+        ui.time, m.is_pressed, m.is_toggled, m.move_rel, ui.SETTINGS_PATH = saved
         for p in procs:
             p.terminate()
-    return analyze(moves, rec.sleeps, t0, seconds, cpu)
+        shutil.rmtree(tmp, ignore_errors=True)
+    return analyze(moves, rec.sleeps, clock["t0"], seconds, cpu)
 
 
 def analyze(moves, sleeps, t0, seconds, cpu):
@@ -180,12 +205,15 @@ def _fmt(r):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seconds", type=float, default=6.0)
-    ap.add_argument("--no-load", action="store_true", help="skip the busy-CPU run")
+    ap.add_argument("--only", choices=("idle", "load"), help="run one condition")
+    ap.add_argument("--app", action="store_true", help="run the whole (hidden) window")
     ap.add_argument("--json", action="store_true", help="also print raw numbers")
     args = ap.parse_args()
-    results = {"idle": run_condition(args.seconds, load=False)}
-    if not args.no_load:
-        results["all cores busy"] = run_condition(args.seconds, load=True)
+    results = {}
+    if args.only != "load":
+        results["idle"] = run_condition(args.seconds, load=False, app_mode=args.app)
+    if args.only != "idle":
+        results["all cores busy"] = run_condition(args.seconds, load=True, app_mode=args.app)
     for name, r in results.items():
         print(f"{name:>15}: {_fmt(r)}")
     if args.json:
