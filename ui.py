@@ -11,8 +11,10 @@ without extra packages.
 """
 
 import json
+import math
 import os
 import random
+import shutil
 import sys
 import threading
 import time
@@ -83,6 +85,7 @@ class Settings:
         # Undo: a checkpoint is taken once changes settle (see App._tick).
         self.history = []
         self.committed = self._state()
+        self.load_error = ""
         # Last hotkey change, for the on-screen display: (counter, text).
         self.notice = (0, "")
 
@@ -104,8 +107,6 @@ class Settings:
 
     def _apply(self, data):
         self.pull_x = float(data.get("pull_x", self.pull_x))
-        if "sway" in data:  # made with the old swing version: start centred
-            self.pull_x = 0.0
         self.pull_y = float(data.get("pull_y", self.pull_y))
         self.step_ms = float(data.get("step_ms", self.step_ms))
         self.jitter = bool(data.get("jitter", self.jitter))
@@ -197,30 +198,70 @@ class Settings:
         return True
 
     # --- file
+    @staticmethod
+    def _clean(data):
+        """One profile from settings.json as in-range values.
+
+        Missing keys get the defaults (not the previous profile's values).
+        Raises ValueError/TypeError on junk such as text or NaN.
+        """
+        data = dict(data)
+        vals = {"pull_x": 0.0, "pull_y": m.DEFAULT_PULL_Y, "step_ms": m.DEFAULT_STEP_MS}
+        for k in vals:
+            if k in data:
+                vals[k] = float(data[k])
+                if not math.isfinite(vals[k]):
+                    raise ValueError(f"{k} is not a number")
+        if "sway" in data:  # made with the old swing version: start centred
+            vals["pull_x"] = 0.0
+        return {
+            "pull_x": round(_clamp(vals["pull_x"], X_MIN, X_MAX), 2),
+            "pull_y": round(_clamp(vals["pull_y"], Y_MIN, Y_MAX), 2),
+            "step_ms": round(_clamp(vals["step_ms"], m.MIN_STEP_MS, m.MAX_STEP_MS), 0),
+            "jitter": bool(data.get("jitter", False)),
+        }
+
     def load(self):
+        """Read settings.json. If it can't be read (say, a typo from editing
+        it by hand), a copy is kept as settings.json.bad before the next
+        auto-save replaces it, and the defaults are used."""
+        self.load_error = ""
         try:
             with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        except (OSError, ValueError):
+        except OSError:
+            return
+        except ValueError:
+            self._keep_bad_file()
             return
         try:
             if "profiles" in data:
-                profiles = {str(k)[:16]: dict(v) for k, v in data["profiles"].items()}
-                if profiles:
-                    self.profiles = dict(list(profiles.items())[:MAX_PROFILES])
-                self.on_top = bool(data.get("on_top", False))
-                self.hud = bool(data.get("hud", True))
-                active = data.get("active")
-                self.use(active if active in self.profiles else self.names()[0])
+                profiles = {str(k)[:16]: self._clean(v) for k, v in data["profiles"].items()}
+                on_top = bool(data.get("on_top", False))
+                hud = bool(data.get("hud", True))
             else:  # settings.json from the first version: one flat set of values
-                self._apply(data)
-                self.profiles = {"Default": self._snapshot()}
-                self.bump()
+                profiles = {"Default": self._clean(data)}
+                on_top, hud = self.on_top, self.hud
+            active = data.get("active")
         except (TypeError, ValueError, AttributeError):
-            pass
+            self._keep_bad_file()
+            return
+        if profiles:
+            self.profiles = dict(list(profiles.items())[:MAX_PROFILES])
+        self.on_top, self.hud = on_top, hud
+        self.use(active if active in self.profiles else self.names()[0])
         self.dirty = False
         self.history = []
         self.committed = self._state()
+
+    def _keep_bad_file(self):
+        bad = SETTINGS_PATH + ".bad"
+        try:
+            shutil.copyfile(SETTINGS_PATH, bad)
+        except OSError:
+            pass
+        self.load_error = (f"settings.json could not be read, so defaults are in use. "
+                           f"Your old file was kept as {os.path.basename(bad)}.")
 
     def save(self):
         self.dirty = False
@@ -886,7 +927,10 @@ class App:
             c.itemconfig(self.pill_txt, text=pill)
             c.itemconfig(self.pill_dot, fill=dot)
 
-        err = f"{w.error}. Close and run again as administrator." if w.error else ""
+        if w.error.startswith("SendInput"):
+            err = f"{w.error}. Close and run again as administrator."
+        else:
+            err = w.error or s.load_error
         if err != self.err_text:
             self.err_text = err
             c.itemconfig(self.err, text=err)

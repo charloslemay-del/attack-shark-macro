@@ -199,6 +199,61 @@ class SettingsTest(unittest.TestCase):
         s.load()
         self.assertEqual(len(s.names()), ui.MAX_PROFILES)
 
+    def test_missing_keys_use_defaults_not_the_previous_profile(self):
+        self.write(json.dumps({"active": "B", "profiles": {
+            "A": {"pull_y": 9, "step_ms": 30, "jitter": True}, "B": {}}}))
+        s = ui.Settings()
+        s.load()
+        s.use("A")
+        s.use("B")
+        self.assertEqual((s.pull_y, s.step_ms, s.jitter),
+                         (m.DEFAULT_PULL_Y, m.DEFAULT_STEP_MS, False))
+
+    def test_unreadable_file_is_kept_not_overwritten(self):
+        broken = '{"active": "A", "profiles": {"A": {"pull_y": 3},}}'  # trailing comma
+        self.write(broken)
+        s = ui.Settings()
+        s.load()
+        s.set(pull_y=1)
+        s.save()
+        with open(self.path + ".bad", encoding="utf-8") as f:
+            self.assertEqual(f.read(), broken)
+        self.assertTrue(s.load_error)
+
+    def test_junk_values_keep_the_file_and_leave_clean_defaults(self):
+        broken = json.dumps({"active": "B", "profiles": {"A": {"pull_y": 2},
+                                                          "B": {"pull_y": "lots"}}})
+        self.write(broken)
+        s = ui.Settings()
+        s.load()
+        self.assertEqual(s.names(), ["Default"])
+        self.assertEqual(s.pull_y, m.DEFAULT_PULL_Y)
+        with open(self.path + ".bad", encoding="utf-8") as f:
+            self.assertEqual(f.read(), broken)
+
+    def test_nan_is_rejected(self):
+        self.write('{"profiles": {"A": {"pull_y": NaN}}}')
+        s = ui.Settings()
+        s.load()
+        self.assertEqual(s.pull_y, m.DEFAULT_PULL_Y)
+        s.save()
+        self.assertNotIn("NaN", self.read())
+
+    def test_non_object_json_is_kept(self):
+        for text in ('[["pull_y", 2]]', '5', '"hello"', 'null'):
+            self.write(text)
+            s = ui.Settings()
+            s.load()
+            self.assertEqual(s.names(), ["Default"], text)
+            self.assertTrue(s.load_error, text)
+
+    def test_good_file_leaves_no_bad_copy(self):
+        ui.Settings().save()
+        s = ui.Settings()
+        s.load()
+        self.assertFalse(os.path.exists(self.path + ".bad"))
+        self.assertEqual(s.load_error, "")
+
 
 if __name__ == "__main__":
     unittest.main()
