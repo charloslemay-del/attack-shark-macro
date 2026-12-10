@@ -249,6 +249,17 @@ def calibration_moves(counts=CAL_COUNTS):
     return moves, t
 
 
+def furthest(samples, cal):
+    """How far (screen px) the moves `samples` [(ms, dx, dy)] in counts get
+    from where they started, at most."""
+    x = y = worst = 0.0
+    for _ms, dx, dy in samples:
+        x += dx
+        y += dy
+        worst = max(worst, math.hypot(x * cal.px_per_count[0], y * cal.px_per_count[1]))
+    return worst
+
+
 class _Counts:
     """Where moves [(t, dx, dy)] took the mouse by any time."""
 
@@ -447,14 +458,16 @@ def camera(frames, cal, pos=None, breaks=None):
     return out
 
 
-def recoil_samples(frames, cal, t_press, t_release, user=()):
+def recoil_samples(frames, cal, t_press, t_release, user=(), view=None):
     """The moves that would have held the aim still during a spray from
     t_press to t_release (absolute times): [(ms after t_press, dx, dy)],
     one per frame, in mouse counts. The screen shows things `cal.lag`
     late, so each frame counts for that much earlier; your own mouse
     moves `user` [(t, dx, dy)] are taken out (they moved the camera,
-    not the recoil)."""
-    view = camera(frames, cal)
+    not the recoil), and so are the macro's own if you pass them in
+    `user` too. `view`: camera(frames, cal), if already worked out."""
+    if view is None:
+        view = camera(frames, cal)
     pts = [(f[0] - cal.lag, v) for f, v in zip(frames, view) if v is not None]
     if len(pts) < 2:
         return []

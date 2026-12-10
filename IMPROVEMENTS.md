@@ -495,6 +495,22 @@ Owner's answers: almost every recording, early and late in the spray,
   frozen screens, the recoil's samples, the macro's steps with a fake
   screen whose camera turns with every move sent, the switch).
 
+## Correct a pattern from the screen, patterns file (owner: "do 1-4": 1 and 4 first)
+- **Correct pass:** screen recording with the macro armed and pulling.
+  The camera = recoil + the macro's moves + your hand, so recoil = camera
+  minus the moves the macro sent (logged with their times during the
+  spray) minus your hand. That goes through the same pattern making as
+  a screen recording; the camera minus only your hand is what the pull
+  left over, reported as "the aim still moved up to N px". Sim (test):
+  a pattern pulling 480 of 828 counts, one pass gives the right 828
+  within 12 counts. Needs the macro armed (says so otherwise).
+- **Patterns file:** Settings > Patterns file: back up every profile's
+  guns to .json, import (same profile + gun name replaces, in place so
+  the gun in use pulls the new values at once; otherwise added up to 5
+  profiles / 6 guns; junk entries left out and counted). A settings.json
+  imports too. settings.json.before-import keeps the state before.
+- Tests: 336 (6 more).
+
 ## Ideas for next cycles (ranked)
 1. Copy a pattern from one gun or profile to another; import/export a
    pattern as text to share it.

@@ -383,6 +383,40 @@ class ScreenLoopTest(unittest.TestCase):
         self.assertTrue(s.notice[1].startswith("Recorded 1 spray"), s.notice[1])
         self.assertIn("from the screen", s.notice[1])
 
+    def test_correcting_fixes_the_pattern_while_it_pulls(self):
+        s, worker, clock, inp = self.start(seconds=5.0)
+        s.set_rec_source("correct")
+        s.set(pull_y=4.0, step_ms=10.0)  # pulls 0.4 counts per ms: too little
+        clock.at(0.1, lambda: setattr(worker, "record_request", True))
+        clock.at(0.2, lambda: inp.held.add(m.VK_RBUTTON))
+        self.spray(3.0, 1200)
+        seen = []
+        clock.at(4.4, lambda: seen.append((list(inp.moves), worker.record_note[1])))
+        clock.at(4.5, lambda: inp.held.clear())
+        clock.at(4.6, lambda: setattr(worker, "record_request", True))  # finish
+        worker._loop()
+        moves, note = seen[0]
+        pulled = sum(dy for dx, dy in moves)  # calibration's moves add up to 0
+        self.assertAlmostEqual(pulled, 0.4 * 1200, delta=15)  # the old pattern pulled
+        self.assertTrue(note.startswith("Pass 1: aim moved up to"), note)
+        left = worker.rec_left[0]
+        # Recoil 1.6 x 300 + 900 = 1380 x 0.6 = 828 counts, pulled 480: ~350
+        # counts left, 3 counts per pixel in the middle.
+        self.assertGreater(left, 80)
+        path = ui.pull_path(0.0, s.pull_y, s.step_ms, 1.2, 1.0, 1.0, curve=s.curve, drift=s.drift)
+        self.assertAlmostEqual(path[-1][1], 0.6 * (480 + 900), delta=12)
+        self.assertIn("corrected from the screen", s.notice[1])
+
+    def test_correcting_needs_the_macro_armed(self):
+        s, worker, clock, inp = self.start(seconds=0.2)
+        s.set_rec_source("correct")
+        inp.caps = False
+        worker.caps = False
+        worker.record_request = True
+        worker._loop()
+        self.assertIsNone(worker.record)
+        self.assertIn("Arm the macro", worker.record_note[1])
+
     def test_firing_before_the_beeps_is_not_recorded(self):
         s, worker, clock, inp = self.start(seconds=1.0)
         worker.record_request = True
