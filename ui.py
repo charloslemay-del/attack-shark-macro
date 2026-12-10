@@ -22,6 +22,7 @@ import tkinter as tk
 from tkinter import simpledialog
 
 import macro as m
+import tray as tray_mod
 
 # ---------------------------------------------------------------- settings
 
@@ -60,6 +61,54 @@ def _lr_rate(v):
 FIELDS = ("pull_x", "pull_y", "step_ms", "jitter")
 MAX_PROFILES = 5
 
+# ---------------------------------------------------------------- hotkeys
+
+# (action, what it does, default key)
+ACTIONS = (
+    ("arm", "Arm / standby", m.VK_CAPITAL),
+    ("next_profile", "Next profile (with Shift: back)", VK_F4),
+    ("reset", "Reset to defaults", m.VK_F5),
+    ("jitter", "Jitter on / off", m.VK_F6),
+    ("y_down", "Vertical weaker", m.VK_F7),
+    ("y_up", "Vertical stronger", m.VK_F8),
+    ("x_left", "Horizontal left", m.VK_F9),
+    ("x_right", "Horizontal right", m.VK_F10),
+    ("slower", "Slower (interval +10 ms)", m.VK_F11),
+    ("faster", "Faster (interval -10 ms)", m.VK_F12),
+)
+DEFAULT_KEYS = {a: vk for a, _, vk in ACTIONS}
+LOCK_KEYS = (m.VK_CAPITAL, 0x90, 0x91)  # Caps, Num, Scroll Lock: armed while the light is on
+VK_ESCAPE = 0x1B
+# Keys that can't be hotkeys: left/right mouse (they pull), Shift/Ctrl/Alt
+# (used with other keys), Windows keys, and Esc (cancels choosing a key).
+NOT_HOTKEYS = {0x01, 0x02, 0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+               0x5B, 0x5C, VK_ESCAPE}
+CAPTURE_KEYS = tuple(vk for vk in range(0x03, 0xFF) if vk not in NOT_HOTKEYS - {VK_ESCAPE})
+
+_KEY_NAMES = {
+    0x03: "Break", 0x04: "Middle mouse", 0x05: "Mouse 4", 0x06: "Mouse 5",
+    0x08: "Backspace", 0x09: "Tab", 0x0D: "Enter", 0x13: "Pause", 0x14: "Caps Lock",
+    0x20: "Space", 0x21: "Page Up", 0x22: "Page Down", 0x23: "End", 0x24: "Home",
+    0x25: "Left", 0x26: "Up", 0x27: "Right", 0x28: "Down", 0x2C: "Print Screen",
+    0x2D: "Insert", 0x2E: "Delete", 0x5D: "Menu", 0x6A: "Num *", 0x6B: "Num +",
+    0x6D: "Num -", 0x6E: "Num .", 0x6F: "Num /", 0x90: "Num Lock", 0x91: "Scroll Lock",
+    0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/", 0xC0: "`",
+    0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'",
+}
+
+
+def key_name(vk):
+    """Readable name of a Windows virtual-key code."""
+    if vk in _KEY_NAMES:
+        return _KEY_NAMES[vk]
+    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+        return chr(vk)
+    if 0x60 <= vk <= 0x69:
+        return f"Num {vk - 0x60}"
+    if 0x70 <= vk <= 0x87:
+        return f"F{vk - 0x6F}"
+    return f"Key {vk:#04x}"
+
 
 class Settings:
     """Shared between the UI thread and the macro thread.
@@ -77,8 +126,15 @@ class Settings:
         self.enabled = True
         self.on_top = False
         self.hud = True          # show hotkey changes on screen while playing
+        self.tray = True         # minimizing hides the window to the system tray
         self.active = "Default"
         self.profiles = {}
+        self.links = {}          # profile name -> game exe ("game.exe"), for auto switch
+        self.keys = dict(DEFAULT_KEYS)
+        # Choosing a new key: the window sets `capturing` to an action, the
+        # macro thread puts the next key pressed in `captured`.
+        self.capturing = None
+        self.captured = None
         self._defaults()
         self.profiles[self.active] = self._snapshot()
         self.dirty = False
@@ -183,6 +239,8 @@ class Settings:
         if not new or new in self.profiles or old not in self.profiles:
             return False
         self.profiles = {(new if k == old else k): v for k, v in self.profiles.items()}
+        if old in self.links:
+            self.links[new] = self.links.pop(old)
         if self.active == old:
             self.active = new
         self.bump()
@@ -192,10 +250,77 @@ class Settings:
         if name not in self.profiles or len(self.profiles) <= 1:
             return False
         del self.profiles[name]
+        self.links.pop(name, None)
         if self.active == name:
             self.use(self.names()[0])
         self.bump()
         return True
+
+    # --- hotkeys
+    def set_key(self, action, vk):
+        """Give `action` the key `vk`. If another action had that key, the
+        two swap, so no key ever does two things."""
+        if action not in self.keys or not isinstance(vk, int) or vk in NOT_HOTKEYS \
+                or not 0x03 <= vk <= 0xFE:
+            return False
+        old = self.keys[action]
+        for other, key in self.keys.items():
+            if key == vk and other != action:
+                self.keys[other] = old
+        self.keys[action] = vk
+        self.bump()
+        return True
+
+    def reset_keys(self):
+        self.keys = dict(DEFAULT_KEYS)
+        self.bump()
+
+    @staticmethod
+    def _clean_keys(data):
+        """Hotkeys from settings.json, or the defaults if anything is off."""
+        if not isinstance(data, dict):
+            return dict(DEFAULT_KEYS)
+        keys = dict(DEFAULT_KEYS)
+        for action, vk in data.items():
+            if action in keys:
+                if (not isinstance(vk, int) or isinstance(vk, bool) or vk in NOT_HOTKEYS
+                        or not 0x03 <= vk <= 0xFE):
+                    return dict(DEFAULT_KEYS)
+                keys[action] = vk
+        if len(set(keys.values())) != len(keys):
+            return dict(DEFAULT_KEYS)
+        return keys
+
+    # --- auto switch: a profile can be linked to a game's exe
+    @staticmethod
+    def _exe_name(exe):
+        exe = str(exe).strip().strip('"').replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        if exe and not exe.endswith(".exe"):
+            exe += ".exe"
+        return exe[:64]
+
+    def link(self, name, exe):
+        """Link profile `name` to a game. A game links to one profile only."""
+        exe = self._exe_name(exe)
+        if name not in self.profiles or exe in ("", ".exe"):
+            return False
+        self.links = {k: v for k, v in self.links.items() if v != exe}
+        self.links[name] = exe
+        self.bump()
+        return True
+
+    def unlink(self, name):
+        if self.links.pop(name, None) is None:
+            return False
+        self.bump()
+        return True
+
+    def profile_for_exe(self, exe):
+        exe = self._exe_name(exe) if exe else ""
+        for name, linked in self.links.items():
+            if linked == exe and name in self.profiles:
+                return name
+        return None
 
     # --- file
     @staticmethod
@@ -249,6 +374,15 @@ class Settings:
         if profiles:
             self.profiles = dict(list(profiles.items())[:MAX_PROFILES])
         self.on_top, self.hud = on_top, hud
+        if isinstance(data, dict):
+            self.tray = bool(data.get("tray", True))
+        self.keys = self._clean_keys(data.get("keys") if isinstance(data, dict) else None)
+        self.links = {}
+        links = data.get("links") if isinstance(data, dict) else None
+        if isinstance(links, dict):
+            for name, exe in links.items():
+                if name in self.profiles and isinstance(exe, str):
+                    self.link(name, exe)
         self.use(active if active in self.profiles else self.names()[0])
         self.dirty = False
         self.history = []
@@ -269,7 +403,9 @@ class Settings:
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"active": self.active, "on_top": self.on_top, "hud": self.hud,
-                           "profiles": self.profiles}, f, indent=2)
+                           "tray": self.tray,
+                           "profiles": self.profiles, "links": self.links,
+                           "keys": self.keys}, f, indent=2)
             os.replace(tmp, SETTINGS_PATH)
         except OSError:
             pass
@@ -280,39 +416,71 @@ class Settings:
 class MacroWorker(threading.Thread):
     """The macro, running beside the window and reading `Settings`."""
 
-    HOTKEYS = (VK_F4, m.VK_F5, m.VK_F6, m.VK_F7, m.VK_F8, m.VK_F9, m.VK_F10, m.VK_F11, m.VK_F12)
-
     def __init__(self, settings):
         super().__init__(daemon=True)
         self.s = settings
         self.stop_event = threading.Event()
-        # Read by the UI:
-        self.caps = m.is_capslock_on()
+        # Read by the UI: armed (named after Caps Lock, the default arm key).
+        arm = settings.keys["arm"]
+        self.caps = m.is_toggled(arm) if arm in LOCK_KEYS else False
         self.pulling = False
         self.error = ""
+        self.last_exe = None   # program in front at the last auto-switch check
+        self.next_exe_check = 0.0
 
-    def _hotkey(self, vk):
+    def _auto_switch(self, now):
+        """Twice a second: if you switched to a game linked to a profile, use
+        that profile. Only when the program in front changes, so F4 still
+        works inside the game."""
+        if now < self.next_exe_check:
+            return
+        self.next_exe_check = now + 0.5
+        exe = m.foreground_exe()
+        if exe == self.last_exe:
+            return
+        self.last_exe = exe
         s = self.s
-        if vk == VK_F4:
+        name = s.profile_for_exe(exe) if s.links else None
+        if name and name != s.active:
+            s.use(name)
+            s.say(f"Profile: {name} (auto)")
+
+    def _hotkey(self, action):
+        s = self.s
+        if action == "arm":
+            if s.keys["arm"] not in LOCK_KEYS:  # lock keys are read from their light
+                self.caps = not self.caps
+        elif action == "next_profile":
             if m.is_pressed(VK_MENU):  # Alt+F4 closes windows; leave it alone
                 return
             s.next_profile(-1 if m.is_pressed(VK_SHIFT) else 1)
             s.say(f"Profile: {s.active}")
-        elif vk == m.VK_F5:
+        elif action == "reset":
             s.reset()
             s.say("Reset to defaults")
-        elif vk == m.VK_F6:
+        elif action == "jitter":
             s.set(jitter=not s.jitter)
             s.say("Jitter " + ("on" if s.jitter else "off"))
-        elif vk in (m.VK_F7, m.VK_F8):
-            s.set(pull_y=s.pull_y + (PULL_STEP if vk == m.VK_F8 else -PULL_STEP))
+        elif action in ("y_down", "y_up"):
+            s.set(pull_y=s.pull_y + (PULL_STEP if action == "y_up" else -PULL_STEP))
             s.say(f"Vertical  {s.pull_y:.2f}")
-        elif vk in (m.VK_F9, m.VK_F10):
-            s.set(pull_x=s.pull_x + (PULL_STEP if vk == m.VK_F10 else -PULL_STEP))
+        elif action in ("x_left", "x_right"):
+            s.set(pull_x=s.pull_x + (PULL_STEP if action == "x_right" else -PULL_STEP))
             s.say(f"Horizontal  {_lr(s.pull_x)}")
-        elif vk in (m.VK_F11, m.VK_F12):
-            s.set(step_ms=s.step_ms + (MS_STEP if vk == m.VK_F11 else -MS_STEP))
+        elif action in ("slower", "faster"):
+            s.set(step_ms=s.step_ms + (MS_STEP if action == "slower" else -MS_STEP))
             s.say(f"Interval  {s.step_ms:.0f} ms")
+
+    def _capture(self, held):
+        """While the window is waiting for a new key: report the first key
+        that goes down (keys already held when it started don't count)."""
+        for vk in CAPTURE_KEYS:
+            now = m.is_pressed(vk)
+            if now and not held.get(vk, True):
+                self.s.captured = vk
+                held[vk] = now
+                return
+            held[vk] = now
 
     def run(self):
         m.winmm.timeBeginPeriod(1)
@@ -337,22 +505,39 @@ class MacroWorker(threading.Thread):
         the next move), and stops the moment a button is released. Hotkeys
         are read on every pass, so a quick tap is never missed.
         """
-        down = {vk: False for vk in self.HOTKEYS}
+        down = {}
+        held = None  # key states while choosing a new key
         acc_x = acc_y = 0.0
         last = None
         jitter_ms = 0.0
         next_jitter = 0.0
         blocked = False
         while not self.stop_event.is_set():
-            for vk in self.HOTKEYS:
+            keys = self.s.keys
+            capturing = self.s.capturing is not None and self.s.captured is None
+            if capturing:
+                if held is None:
+                    held = {}
+                    for vk in CAPTURE_KEYS:
+                        held[vk] = m.is_pressed(vk)
+                else:
+                    self._capture(held)
+            else:
+                held = None
+            for action, vk in keys.items():
                 now = m.is_pressed(vk)
-                if now and not down[vk]:
-                    self._hotkey(vk)
+                # A key seen for the first time (just assigned) doesn't fire
+                # until it is pressed again; while choosing a key, none do.
+                if now and not down.get(vk, True) and self.s.capturing is None:
+                    self._hotkey(action)
                 down[vk] = now
 
-            # No on-screen popup for Caps Lock: it fired on every press,
-            # even while typing in chat. The window shows Armed/Standby.
-            self.caps = m.is_capslock_on()
+            self._auto_switch(time.perf_counter())
+
+            # No on-screen popup for arming: it fired on every Caps Lock
+            # press, even while typing in chat. The window shows the state.
+            if keys["arm"] in LOCK_KEYS:
+                self.caps = m.is_toggled(keys["arm"])
             active = (
                 self.s.enabled
                 and self.caps
@@ -670,14 +855,21 @@ class App:
         self.enable = Toggle(c, x2 - 22 - 52, hy1 + 44, self._on_enabled,
                              on="#ffffff", off="#7c6af0", knob_on=ACCENT, knob_off="#c9c1ff",
                              w=52, h=28)
+        round_rect(c, x2 - 22 - 84, hy2 - 38, x2 - 22, hy2 - 12, 13, fill="#6d5ae0",
+                   outline="", tags="gear")
+        c.create_text(x2 - 22 - 42, hy2 - 25, text="\u2699  Settings", fill="white",
+                      font=(FONT, 9, "bold"), tags="gear")
+        self._clickable("gear", self._open_settings)
+        self.settings_win = None
+        self.keys_shown = None
 
         # ---- profiles card
         py1, py2 = 224, 304
         card(c, x1, py1, x2, py2)
         c.create_text(x1 + 20, py1 + 16, text="Profiles", anchor="nw", fill=TEXT,
                       font=(FONT, 12, "bold"))
-        c.create_text(x2 - 20, py1 + 19, text="F4 / Shift+F4  ·  right-click to edit", anchor="ne",
-                      fill=MUTED, font=(FONT, 8))
+        self.hint_profiles = c.create_text(x2 - 20, py1 + 19, text="", anchor="ne",
+                                           fill=MUTED, font=(FONT, 8))
         self.chip_area = (x1 + 18, py1 + 44, x2 - 18)
 
         # ---- pull settings card
@@ -687,19 +879,20 @@ class App:
         c.create_text(x1 + 20, sy1 + 18, text="Pull settings", anchor="nw", fill=TEXT,
                       font=(FONT, 12, "bold"))
         rows = [
-            ("Vertical pull", "F7 / F8", Y_MIN, Y_MAX, PULL_STEP, self._on_y, False),
-            ("Horizontal", "F9 / F10", X_MIN, X_MAX, PULL_STEP, self._on_x, True),
-            ("Step interval", "F11 / F12", m.MIN_STEP_MS, m.MAX_STEP_MS, MS_STEP, self._on_ms, False),
+            ("Vertical pull", ("y_down", "y_up"), Y_MIN, Y_MAX, PULL_STEP, self._on_y, False),
+            ("Horizontal", ("x_left", "x_right"), X_MIN, X_MAX, PULL_STEP, self._on_x, True),
+            ("Step interval", ("slower", "faster"), m.MIN_STEP_MS, m.MAX_STEP_MS, MS_STEP,
+             self._on_ms, False),
         ]
-        self.sliders, self.values = [], []
+        self.sliders, self.values, self.key_chips = [], [], []
         ry = sy1 + 56
         for i, (label, keys, lo, hi, res, cmd, center) in enumerate(rows):
             t = c.create_text(x1 + 20, ry, text=label, anchor="w", fill=TEXT, font=(FONT, 10))
             bx = c.bbox(t)[2] + 8
-            kb = c.create_text(bx + 7, ry, text=keys, anchor="w", fill=MUTED, font=(FONT, 8))
-            kx1, ky1, kx2, ky2 = c.bbox(kb)
-            chip = round_rect(c, kx1 - 7, ky1 - 2, kx2 + 7, ky2 + 2, 8, fill="#f1f2f8", outline="")
+            kb = c.create_text(bx + 7, ry, text="", anchor="w", fill=MUTED, font=(FONT, 8))
+            chip = round_rect(c, bx, ry - 8, bx + 10, ry + 8, 8, fill="#f1f2f8", outline="")
             c.tag_raise(kb, chip)
+            self.key_chips.append((kb, chip, keys))
             self.values.append(c.create_text(x2 - 20, ry, text="", anchor="e", fill=ACCENT,
                                              font=(FONT, 11, "bold"), tags=f"val{i}"))
             # Double-click the number to type an exact value.
@@ -719,8 +912,8 @@ class App:
         card(c, x1, by1, mid - 6, by2)
         c.create_text(x1 + 18, by1 + 22, text="Jitter", anchor="nw", fill=TEXT,
                       font=(FONT, 11, "bold"))
-        c.create_text(x1 + 18, by1 + 44, text="Wiggle  ·  F6", anchor="nw",
-                      fill=MUTED, font=(FONT, 8))
+        self.hint_jitter = c.create_text(x1 + 18, by1 + 44, text="", anchor="nw",
+                                         fill=MUTED, font=(FONT, 8))
         self.jitter = Toggle(c, mid - 6 - 18 - 46, by1 + 24, self._on_jitter,
                              on=ACCENT, off="#d6d9e8", knob_on="#ffffff", knob_off="#ffffff")
 
@@ -731,8 +924,8 @@ class App:
                       tags="reset")
         c.create_text(mid + 70, by1 + 22, text="Reset", anchor="nw", fill=TEXT,
                       font=(FONT, 11, "bold"), tags="reset")
-        c.create_text(mid + 70, by1 + 44, text="Defaults  ·  F5", anchor="nw",
-                      fill=MUTED, font=(FONT, 8), tags="reset")
+        self.hint_reset = c.create_text(mid + 70, by1 + 44, text="", anchor="nw",
+                                        fill=MUTED, font=(FONT, 8), tags="reset")
         self._clickable("reset", self._on_reset)
 
         # ---- footer
@@ -756,6 +949,14 @@ class App:
         c.bind("<MouseWheel>", lambda e: self._wheel(e, 1 if e.delta > 0 else -1))
         c.bind("<Button-4>", lambda e: self._wheel(e, 1))
         c.bind("<Button-5>", lambda e: self._wheel(e, -1))
+        # System tray: minimize hides the window there (if turned on).
+        self.tray = None
+        self.hidden = False
+        self.closed = False
+        self.tray_tip = ""
+        root.bind("<Unmap>", self._on_unmap)
+        if self.s.tray:
+            self._start_tray()
         self.worker.start()
         self._tick()
 
@@ -783,7 +984,7 @@ class App:
             for n in names:
                 label = n if len(n) <= limit else n[:limit - 1] + "\u2026"
                 t = c.create_text(0, 0, text=label, font=(FONT, 9, "bold"), tags="chip")
-                w = c.bbox(t)[2] - c.bbox(t)[0] + 26
+                w = c.bbox(t)[2] - c.bbox(t)[0] + 26 + (10 if n in s.links else 0)
                 c.delete(t)
                 items.append((n, label, x, w))
                 x += w + 8
@@ -794,7 +995,12 @@ class App:
             on = n == s.active
             round_rect(c, x, y, x + w, y + 28, 14, fill=ACCENT if on else "#f1f2f8",
                        outline="", tags=("chip", tag))
-            c.create_text(x + w / 2, y + 14, text=label, fill="white" if on else TEXT,
+            tx = x + w / 2
+            if n in s.links:  # green dot = switches by itself when its game is in front
+                tx += 5
+                c.create_oval(x + 11, y + 11, x + 17, y + 17, fill=GREEN, outline="",
+                              tags=("chip", tag))
+            c.create_text(tx, y + 14, text=label, fill="white" if on else TEXT,
                           font=(FONT, 9, "bold"), tags=("chip", tag))
             self._clickable(tag, lambda n=n: self.s.use(n))
             c.tag_bind(tag, "<Button-3>", lambda e, n=n: self._chip_menu(e, n))
@@ -820,7 +1026,57 @@ class App:
         menu.add_command(label="Rename", command=lambda: self._rename(name))
         menu.add_command(label="Delete", command=lambda: self.s.delete(name),
                          state="normal" if len(self.s.profiles) > 1 else "disabled")
+        menu.add_separator()
+        linked = self.s.links.get(name)
+        if linked:
+            menu.add_command(label=f"Linked to {linked}", state="disabled")
+            menu.add_command(label="Change game\u2026", command=lambda: self._link_dialog(name))
+            menu.add_command(label="Unlink game", command=lambda: self.s.unlink(name))
+        else:
+            menu.add_command(label="Link to a game\u2026", command=lambda: self._link_dialog(name))
         menu.tk_popup(e.x_root, e.y_root)
+
+    def _link_dialog(self, name):
+        """Pick the game this profile switches to on its own."""
+        own = os.path.basename(sys.executable).lower()
+        exes = [e for e in m.open_window_exes()
+                if e != own and e not in ("explorer.exe", "python.exe", "pythonw.exe")]
+        d = tk.Toplevel(self.root)
+        d.title(f"Link {name} to a game")
+        d.configure(bg=CARD, padx=16, pady=12)
+        d.resizable(False, False)
+        d.transient(self.root)
+        if self.s.on_top:
+            d.attributes("-topmost", True)
+        tk.Label(d, text=f"When this game is in front, switch to \u201c{name}\u201d.\n"
+                         "Start the game first, then pick it below, or type its .exe name.",
+                 bg=CARD, fg=TEXT, font=(FONT, 9), justify="left").pack(anchor="w")
+        lb = tk.Listbox(d, height=min(10, max(4, len(exes))), width=40, font=(FONT, 10),
+                        activestyle="none", exportselection=False)
+        for e in exes:
+            lb.insert("end", e)
+        lb.pack(fill="x", pady=8)
+        var = tk.StringVar(value=self.s.links.get(name, ""))
+        entry = tk.Entry(d, textvariable=var, font=(FONT, 10))
+        entry.pack(fill="x")
+        lb.bind("<<ListboxSelect>>",
+                lambda e: lb.curselection() and var.set(lb.get(lb.curselection()[0])))
+
+        def ok(_e=None):
+            if self.s.link(name, var.get()):
+                d.destroy()
+            else:
+                entry.focus_set()
+
+        row = tk.Frame(d, bg=CARD)
+        row.pack(fill="x", pady=(10, 0))
+        tk.Button(row, text="Cancel", command=d.destroy, width=9).pack(side="right")
+        tk.Button(row, text="Link", command=ok, width=9).pack(side="right", padx=6)
+        lb.bind("<Double-Button-1>", ok)
+        d.bind("<Return>", ok)
+        d.bind("<Escape>", lambda e: d.destroy())
+        entry.focus_set()
+        return d
 
     def _rename(self, name):
         new = self._ask("Rename profile", "New name:", name)
@@ -870,6 +1126,156 @@ class App:
     def _on_reset(self):
         self.s.reset()
 
+    # --- hotkeys shown in the window
+    def _draw_key_hints(self):
+        c, k = self.c, self.s.keys
+        name = {a: key_name(vk) for a, vk in k.items()}
+        c.itemconfig(self.hint_profiles,
+                     text=f"{name['next_profile']} / Shift+{name['next_profile']}"
+                          "  \u00b7  right-click to edit")
+        c.itemconfig(self.hint_jitter, text=f"Wiggle  \u00b7  {name['jitter']}")
+        c.itemconfig(self.hint_reset, text=f"Defaults  \u00b7  {name['reset']}")
+        for kb, chip, (a, b) in self.key_chips:
+            c.itemconfig(kb, text=f"{name[a]} / {name[b]}")
+            x1, y1, x2, y2 = c.bbox(kb)
+            r = 8
+            pts = [x1 - 7 + r, y1 - 2, x2 + 7 - r, y1 - 2, x2 + 7, y1 - 2, x2 + 7, y1 - 2 + r,
+                   x2 + 7, y2 + 2 - r, x2 + 7, y2 + 2, x2 + 7 - r, y2 + 2, x1 - 7 + r, y2 + 2,
+                   x1 - 7, y2 + 2, x1 - 7, y2 + 2 - r, x1 - 7, y1 - 2 + r, x1 - 7, y1 - 2]
+            c.coords(chip, *pts)
+
+    # --- settings window (hotkeys)
+    def _open_settings(self):
+        if self.settings_win is not None and self.settings_win.winfo_exists():
+            self.settings_win.lift()
+            self.settings_win.focus_force()
+            return
+        d = self.settings_win = tk.Toplevel(self.root)
+        d.title("Settings")
+        d.configure(bg=CARD, padx=18, pady=14)
+        d.resizable(False, False)
+        d.transient(self.root)
+        if self.s.on_top:
+            d.attributes("-topmost", True)
+        d.protocol("WM_DELETE_WINDOW", self._close_settings)
+        d.bind("<Escape>", lambda e: self.s.capturing is None and self._close_settings())
+        tk.Label(d, text="Hotkeys", bg=CARD, fg=TEXT, font=(FONT, 12, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w")
+        tk.Label(d, text="Click a key, then press the new one (Esc cancels).\n"
+                         "Mouse buttons 3, 4 and 5 work too. Picking a key that is\n"
+                         "already used swaps the two.",
+                 bg=CARD, fg=MUTED, font=(FONT, 8), justify="left").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        self.key_buttons = {}
+        for i, (action, label, _vk) in enumerate(ACTIONS):
+            tk.Label(d, text=label, bg=CARD, fg=TEXT, font=(FONT, 10)).grid(
+                row=i + 2, column=0, sticky="w", pady=2)
+            b = tk.Button(d, width=16, font=(FONT, 9, "bold"), relief="groove",
+                          command=lambda a=action: self._choose_key(a))
+            b.grid(row=i + 2, column=1, sticky="e", padx=(16, 0), pady=2)
+            self.key_buttons[action] = b
+        self.settings_row = len(ACTIONS) + 2
+        tk.Button(d, text="Reset hotkeys", command=self.s.reset_keys).grid(
+            row=self.settings_row, column=0, sticky="w", pady=(10, 0))
+        tk.Label(d, text="Window", bg=CARD, fg=TEXT, font=(FONT, 12, "bold")).grid(
+            row=self.settings_row + 1, column=0, columnspan=2, sticky="w", pady=(16, 4))
+        self.tray_var = tk.BooleanVar(value=self.s.tray)
+        tk.Checkbutton(d, text="Minimize to the system tray (click the tray icon to bring it back)",
+                       variable=self.tray_var, command=self._on_tray_option, bg=CARD,
+                       activebackground=CARD, font=(FONT, 9)).grid(
+            row=self.settings_row + 2, column=0, columnspan=2, sticky="w")
+        self._refresh_settings()
+
+    # --- system tray
+    def _start_tray(self):
+        icon = os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "icon.ico")
+        self.tray = tray_mod.TrayIcon(icon if os.path.exists(icon) else None,
+                                      "Attack Shark Macro", self._tray_menu)
+        self.tray_tip = ""
+        self.tray.start()
+
+    def _stop_tray(self):
+        if self.tray is not None:
+            self.tray.stop()
+            self.tray = None
+        if self.hidden:
+            self._show()
+
+    def _tray_ok(self):
+        return self.tray is not None and self.tray.ok
+
+    def _tray_menu(self):
+        """Right-click menu. Runs on the tray thread: plain attributes only."""
+        return [("show", "Hide window" if not self.hidden else "Show window", False),
+                ("enable", "Macro on", self.s.enabled),
+                None,
+                ("quit", "Quit", False)]
+
+    def _on_tray_option(self):
+        self.s.tray = bool(self.tray_var.get())
+        self.s.bump()
+        if self.s.tray and self.tray is None:
+            self._start_tray()
+        elif not self.s.tray:
+            self._stop_tray()
+
+    def _on_unmap(self, e):
+        if e.widget is self.root and self.s.tray and self._tray_ok() \
+                and self.root.state() == "iconic":
+            self.root.after(0, self._hide)
+
+    def _hide(self):
+        self.hidden = True
+        self.root.withdraw()
+
+    def _show(self):
+        self.hidden = False
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-topmost", self.s.on_top)
+        self.root.focus_force()
+
+    def _tray_events(self):
+        while self.tray is not None:
+            try:
+                event = self.tray.events.get_nowait()
+            except Exception:  # queue.Empty
+                return
+            if event in ("toggle", "show"):
+                if self.hidden or self.root.state() == "iconic":
+                    self._show()
+                else:
+                    self._hide()
+            elif event == "enable":
+                self.s.enabled = not self.s.enabled
+                self.s.bump()
+            elif event == "quit":
+                self.close()
+                return
+
+    def _choose_key(self, action):
+        s = self.s
+        s.captured = None
+        s.capturing = None if s.capturing == action else action
+        self._refresh_settings()
+
+    def _close_settings(self):
+        self.s.capturing = None
+        self.s.captured = None
+        if self.settings_win is not None:
+            self.settings_win.destroy()
+        self.settings_win = None
+
+    def _refresh_settings(self):
+        if self.settings_win is None or not self.settings_win.winfo_exists():
+            return
+        for action, b in self.key_buttons.items():
+            if self.s.capturing == action:
+                b.config(text="Press a key\u2026", fg=ACCENT)
+            else:
+                b.config(text=key_name(self.s.keys[action]), fg=TEXT)
+
     # --- settings -> UI (also picks up hotkey changes)
     def _tick(self):
         s, c, w = self.s, self.c, self.worker
@@ -885,7 +1291,7 @@ class App:
                                          f"{_lr_rate(s.pull_x * per_s)}")
             self.jitter.set(s.jitter)
             self.enable.set(s.enabled)
-            key = (tuple(s.names()), s.active)
+            key = (tuple(s.names()), s.active, tuple(sorted(s.links.items())))
             if key != self.chip_key:
                 self.chip_key = key
                 self._draw_chips()
@@ -894,6 +1300,10 @@ class App:
             c.itemconfig(self.pin_txt, fill="white" if s.on_top else MUTED)
             c.itemconfig(self.hud_bg, fill=ACCENT if s.hud else TRACK)
             c.itemconfig(self.hud_txt, fill="white" if s.hud else MUTED)
+            if s.keys != self.keys_shown:
+                self.keys_shown = dict(s.keys)
+                self._draw_key_hints()
+                self._refresh_settings()
             self.last_change = time.monotonic()
 
         # Save (and take an undo checkpoint) shortly after the last change,
@@ -901,6 +1311,13 @@ class App:
         if s.dirty and time.monotonic() - self.last_change > 0.8:
             s.checkpoint()
             s.save()
+
+        if s.captured is not None:
+            vk, action = s.captured, s.capturing
+            s.captured = s.capturing = None
+            if vk != VK_ESCAPE and action:
+                s.set_key(action, vk)
+            self._refresh_settings()
 
         n, text = s.notice
         if n != self.seen_notice:
@@ -915,7 +1332,9 @@ class App:
         elif w.caps:
             state = ("Armed", "ARMED", AMBER, "Hold right + left click to pull")
         else:
-            state = ("Standby", "STANDBY", MUTED, "Turn Caps Lock on to arm")
+            arm = s.keys["arm"]
+            how = "Turn {} on to arm" if arm in LOCK_KEYS else "Press {} to arm"
+            state = ("Standby", "STANDBY", MUTED, how.format(key_name(arm)))
         admin = "Admin: yes" if self.admin else "Admin: NO, may not work in games"
         key = state + (admin,)
         if key != self.last_state:
@@ -925,6 +1344,16 @@ class App:
             c.itemconfig(self.hero_sub, text=f"{sub}\n{admin}")
             c.itemconfig(self.pill_txt, text=pill)
             c.itemconfig(self.pill_dot, fill=dot)
+
+        if self._tray_ok():
+            tip = f"Attack Shark Macro: {state[0]} ({s.active})"
+            if tip != self.tray_tip:
+                self.tray_tip = tip
+                self.tray.set_tip(tip)
+        if self.tray is not None:
+            self._tray_events()
+            if self.closed:
+                return
 
         if w.error.startswith("SendInput"):
             err = f"{w.error}. Close and run again as administrator."
@@ -936,8 +1365,13 @@ class App:
         self.root.after(50, self._tick)
 
     def close(self):
+        self.closed = True
+        self.s.capturing = None
         self.worker.stop_event.set()
         self.worker.join(timeout=1.5)
+        if self.tray is not None:
+            self.tray.stop()
+            self.tray = None
         self.s.save()
         self.root.destroy()
 

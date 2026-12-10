@@ -72,6 +72,20 @@ real mouse or keyboard.
   typing in chat. Removed; the window still shows the state and the HUD still
   shows hotkey changes. New test (fails on the old code).
 
+## Features the owner asked for (2026-12-10)
+- **Auto profile switch:** link a profile to a game exe (right-click chip).
+  The macro checks the program in front twice a second and switches only when
+  it changes, so F4 inside the game still sticks. 14 tests.
+- **Custom hotkeys:** Settings window to rebind every action and the arm key
+  (mouse buttons 3-5 allowed, duplicates swap). Non-lock arm keys toggle.
+  A key held while being assigned does not fire. 20 tests.
+- **Tray mode:** `tray.py`, a standard-library tray icon on its own thread;
+  clicks become queue events read by the window's timer, so tkinter is only
+  touched on its own thread. 13 tests plus 3 Windows-only checks (real tray
+  icon, window list, foreground exe).
+- No new dependencies: tray done with ctypes instead of pystray + Pillow,
+  which would have added ~5 MB to the exe.
+
 ## Ideas for next cycles (ranked)
 1. Speeds above ~1000 px/s fall short when Windows wakes the thread late
    (3 px per-move cap). Fixing it means loosening the safety cap. Owner's call.
