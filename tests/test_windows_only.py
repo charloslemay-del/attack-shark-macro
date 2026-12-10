@@ -42,9 +42,6 @@ class RealWindowsTest(unittest.TestCase):
         th.join()
         self.assertEqual(got, [True, m.THREAD_PRIORITY_TIME_CRITICAL])
 
-    def test_power_throttling_can_be_turned_off(self):
-        self.assertTrue(m.disable_power_throttling())
-
     def test_foreground_exe(self):
         exe = m.foreground_exe()
         self.assertIsInstance(exe, str)

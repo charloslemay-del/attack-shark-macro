@@ -199,25 +199,3 @@ def raise_thread_priority() -> bool:
     pull loop sleeps between moves and uses about 1% of one core."""
     return bool(kernel32.SetThreadPriority(kernel32.GetCurrentThread(),
                                            THREAD_PRIORITY_TIME_CRITICAL))
-
-
-class _POWER_THROTTLING_STATE(ctypes.Structure):
-    _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG),
-                ("StateMask", wintypes.ULONG)]
-
-
-kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-kernel32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
-                                           wintypes.DWORD]
-
-
-def disable_power_throttling() -> bool:
-    """Ask Windows not to slow this process down when its window is hidden
-    or behind the game: no "efficiency mode" (EcoQoS) and keep the timer
-    precision it asked for. Returns False on Windows versions without it."""
-    ProcessPowerThrottling = 4
-    EXECUTION_SPEED, IGNORE_TIMER_RESOLUTION = 0x1, 0x4
-    state = _POWER_THROTTLING_STATE(1, EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION, 0)
-    return bool(kernel32.SetProcessInformation(kernel32.GetCurrentProcess(),
-                                               ProcessPowerThrottling,
-                                               ctypes.byref(state), ctypes.sizeof(state)))
