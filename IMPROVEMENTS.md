@@ -86,6 +86,14 @@ real mouse or keyboard.
 - No new dependencies: tray done with ctypes instead of pystray + Pillow,
   which would have added ~5 MB to the exe.
 
+## Live pull preview (owner asked)
+- The pull math moved out of the loop into `pull_tick()`; `pull_path()` runs it
+  at 1 ms ticks to draw a 1 s path in the window. The loop now calls the same
+  function, so the preview can't drift from what the macro does. A test
+  checks the preview's end point against the real loop on a fake clock.
+  1000 ticks take ~1.4 ms, so redrawing on every slider move is fine.
+  Window is 20 px taller; the two footer hint lines became one.
+
 ## Ideas for next cycles (ranked)
 1. Speeds above ~1000 px/s fall short when Windows wakes the thread late
    (3 px per-move cap). Fixing it means loosening the safety cap. Owner's call.

@@ -58,6 +58,37 @@ def _lr_rate(v):
     return f"{abs(v):.1f} px/s {'left' if v < 0 else 'right'}"
 
 
+def pull_tick(acc_x, acc_y, pull_x, pull_y, step_ms, dt_ms):
+    """One pass of the pull loop: how far to move now.
+
+    Adds (pull per step) x (time passed / step interval) to the leftover
+    fractions, moves the whole pixels (never more than the 3 px safety cap
+    per move), and keeps the rest for next time, but never a backlog big
+    enough to cause a jerk. Returns (dx, dy, acc_x, acc_y).
+    The macro and the preview both use this, so the preview is exact.
+    """
+    acc_x += pull_x * dt_ms / step_ms
+    acc_y += pull_y * dt_ms / step_ms
+    sx = int(_clamp(acc_x, -m.MAX_STEP, m.MAX_STEP))
+    sy = int(_clamp(acc_y, -m.MAX_STEP, m.MAX_STEP))
+    limit = 2 * m.MAX_STEP
+    return sx, sy, _clamp(acc_x - sx, -limit, limit), _clamp(acc_y - sy, -limit, limit)
+
+
+def pull_path(pull_x, pull_y, step_ms, seconds=1.0, tick_ms=1.0):
+    """Where the cursor goes during a pull of `seconds`, one point per tick,
+    starting at (0, 0). Jitter is left out (it is random)."""
+    x = y = 0
+    acc_x = acc_y = 0.0
+    points = [(0, 0)]
+    for _ in range(int(round(seconds * 1000.0 / tick_ms))):
+        dx, dy, acc_x, acc_y = pull_tick(acc_x, acc_y, pull_x, pull_y, step_ms, tick_ms)
+        x += dx
+        y += dy
+        points.append((x, y))
+    return points
+
+
 FIELDS = ("pull_x", "pull_y", "step_ms", "jitter")
 MAX_PROFILES = 5
 
@@ -561,17 +592,8 @@ class MacroWorker(threading.Thread):
             last = t
 
             step = self.s.step_ms
-            acc_x += self.s.pull_x * dt_ms / step
-            acc_y += self.s.pull_y * dt_ms / step
-
-            sx = int(_clamp(acc_x, -m.MAX_STEP, m.MAX_STEP))
-            sy = int(_clamp(acc_y, -m.MAX_STEP, m.MAX_STEP))
-            acc_x -= sx
-            acc_y -= sy
-            # Don't build up a big backlog that would be paid back as a jerk.
-            limit = 2 * m.MAX_STEP
-            acc_x = _clamp(acc_x, -limit, limit)
-            acc_y = _clamp(acc_y, -limit, limit)
+            sx, sy, acc_x, acc_y = pull_tick(acc_x, acc_y, self.s.pull_x, self.s.pull_y,
+                                             step, dt_ms)
 
             if self.s.jitter:
                 jitter_ms += dt_ms
@@ -818,7 +840,7 @@ class App:
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
-        H = 762
+        H = 782
         c = self.c = tk.Canvas(root, width=W, height=H, bg=BG, highlightthickness=0, bd=0)
         c.pack()
         x1, x2 = PAD, W - PAD
@@ -874,7 +896,7 @@ class App:
 
         # ---- pull settings card
         sy1 = py2 + 16
-        sy2 = sy1 + 262
+        sy2 = sy1 + 312
         card(c, x1, sy1, x2, sy2)
         c.create_text(x1 + 20, sy1 + 18, text="Pull settings", anchor="nw", fill=TEXT,
                       font=(FONT, 12, "bold"))
@@ -903,8 +925,13 @@ class App:
             self.sliders.append(Slider(c, x1 + 28, ry + 28, (x2 - x1) - 56, lo, hi, res, cmd,
                                        center_fill=center))
             ry += 64
-        self.rate = c.create_text(x1 + 20, sy2 - 22, text="", anchor="w", fill=MUTED,
+        # ---- live preview of one second of pulling
+        c.create_text(x1 + 20, sy2 - 62, text="Preview  \u00b7  1 s pull", anchor="w",
+                      fill=TEXT, font=(FONT, 9, "bold"))
+        self.rate = c.create_text(x1 + 20, sy2 - 46, text="", anchor="nw", fill=MUTED,
                                   font=(FONT, 9))
+        self.preview_box = (x2 - 20 - 150, sy2 - 76, x2 - 20, sy2 - 14)
+        round_rect(c, *self.preview_box, 10, fill="#f6f7fb", outline=CARD_EDGE)
 
         # ---- bottom row: jitter + reset
         by1, by2 = sy2 + 16, sy2 + 16 + 74
@@ -929,11 +956,10 @@ class App:
         self._clickable("reset", self._on_reset)
 
         # ---- footer
-        c.create_text(W / 2, by2 + 24, text="Hotkeys work while you play  ·  scroll a slider for fine steps",
+        c.create_text(W / 2, by2 + 22, text="Scroll = fine step  \u00b7  double-click a value to type  \u00b7  "
+                                            "Ctrl+Z undo",
                       fill=MUTED, font=(FONT, 9))
-        c.create_text(W / 2, by2 + 42, text="Double-click a value to type it  ·  Ctrl+Z undo  ·  Ctrl+1-5 profile",
-                      fill=MUTED, font=(FONT, 9))
-        self.err = c.create_text(W / 2, by2 + 64, text="", fill=RED, font=(FONT, 9),
+        self.err = c.create_text(W / 2, by2 + 44, text="", fill=RED, font=(FONT, 9),
                                  width=W - 2 * PAD, justify="center")
         self.err_text = ""
 
@@ -1126,6 +1152,48 @@ class App:
     def _on_reset(self):
         self.s.reset()
 
+    # --- live preview
+    def _draw_preview(self):
+        """Draw the path of a 1 s pull with the current values, scaled to fit
+        the box. Dots mark every 100 ms, so spacing shows the speed."""
+        c, s = self.c, self.s
+        c.delete("preview")
+        bx1, by1, bx2, by2 = self.preview_box
+        pts = pull_path(s.pull_x, s.pull_y, s.step_ms)
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        w, h = max(xs) - min(xs), max(ys) - min(ys)
+        if w == 0 and h == 0:
+            cx, cy = (bx1 + bx2) / 2, (by1 + by2) / 2
+            c.create_oval(cx - 4, cy - 4, cx + 4, cy + 4, fill=MUTED, outline="", tags="preview")
+            c.create_text(cx, by2 - 9, text="no movement", fill=MUTED, font=(FONT, 7),
+                          tags="preview")
+            return
+        pad = 10
+        scale = min((bx2 - bx1 - 2 * pad) / max(w, 1), (by2 - by1 - 2 * pad) / max(h, 1))
+        ox = (bx1 + bx2) / 2 - (min(xs) + w / 2) * scale
+        oy = (by1 + by2) / 2 - (min(ys) + h / 2) * scale
+
+        def at(p):
+            return ox + p[0] * scale, oy + p[1] * scale
+
+        line = []
+        for p in pts[::10]:
+            line.extend(at(p))
+        line.extend(at(pts[-1]))
+        c.create_line(*line, fill=ACCENT, width=2, capstyle="round", tags="preview")
+        for p in pts[100:-1:100]:
+            x, y = at(p)
+            c.create_oval(x - 2, y - 2, x + 2, y + 2, fill=ACCENT, outline="", tags="preview")
+        x, y = at(pts[0])
+        c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=CARD, outline=ACCENT, width=2,
+                      tags="preview")
+        x, y = at(pts[-1])
+        c.create_oval(x - 4, y - 4, x + 4, y + 4, fill=ACCENT, outline="", tags="preview")
+        dist = (pts[-1][0] ** 2 + pts[-1][1] ** 2) ** 0.5
+        c.create_text(bx2 - 6, by1 + 4, text=f"{dist:.0f} px", anchor="ne", fill=MUTED,
+                      font=(FONT, 7), tags="preview")
+
     # --- hotkeys shown in the window
     def _draw_key_hints(self):
         c, k = self.c, self.s.keys
@@ -1287,8 +1355,9 @@ class App:
             c.itemconfig(self.values[1], text=_lr(s.pull_x))
             c.itemconfig(self.values[2], text=f"{s.step_ms:.0f} ms")
             per_s = 1000.0 / s.step_ms
-            c.itemconfig(self.rate, text=f"About {s.pull_y * per_s:.1f} px/s down  ·  "
+            c.itemconfig(self.rate, text=f"About {s.pull_y * per_s:.1f} px/s down\n"
                                          f"{_lr_rate(s.pull_x * per_s)}")
+            self._draw_preview()
             self.jitter.set(s.jitter)
             self.enable.set(s.enabled)
             key = (tuple(s.names()), s.active, tuple(sorted(s.links.items())))
