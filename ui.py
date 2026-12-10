@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import simpledialog
+from tkinter import filedialog, simpledialog
 
 import macro as m
 import rawmouse
@@ -369,7 +369,7 @@ REC_GAP = 5                   # bins between pattern points at least (50 ms)
 REC_TOL_PCT = 4.0             # how close the Strength points follow what you did
 REC_TOL_SIDE = 0.05           # ... and the Sideways points (px per step)
 REC_TAKES = 3                 # sprays per recording (you can finish after fewer)
-REC_SOURCES = ("mouse", "screen")
+REC_SOURCES = ("mouse", "screen", "correct")
 AIM_STILL_S = 0.5             # screen: held still this long (right click held) starts calibrating
 AIM_STILL_COUNTS = 4          # ... moving less than this (counts) in that time
 SCREEN_SETTLE_S = 0.08        # screen: wait this long past the input lag after a spray
@@ -1064,6 +1064,65 @@ class Settings:
         if len(names) > 1:
             self.use_gun(names[(names.index(self.current_gun()) + step) % len(names)])
 
+    # --- patterns to and from a file (back up, share)
+    @_locked
+    def export_patterns(self):
+        """Every profile's guns and their values, for a backup file."""
+        self._store()
+        return {"attack_shark_patterns": 1,
+                "profiles": {p: {"guns": {g: dict(v) for g, v in self.guns.get(p, {}).items()}}
+                             for p in self.profiles}}
+
+    @_locked
+    def import_patterns(self, data):
+        """Guns from a backup file: a gun with the same name in the same
+        profile is replaced, others are added (a missing profile is made).
+        What doesn't fit (MAX_PROFILES, MAX_GUNS) or can't be read is left
+        out. Returns (added, replaced, left out)."""
+        if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
+            raise ValueError("not a patterns file")
+        self._store()
+        added = replaced = left = 0
+        for pname, pdata in data["profiles"].items():
+            pname = str(pname).strip()[:16]
+            raw = pdata.get("guns") if isinstance(pdata, dict) else None
+            if not pname or not isinstance(raw, dict) or not raw:
+                continue
+            if pname not in self.profiles:
+                if len(self.profiles) >= MAX_PROFILES:
+                    left += len(raw)
+                    continue
+                self.guns[pname], self.gun[pname], self.gun_keys[pname] = {}, None, {}
+            target = self.guns[pname]
+            for g, gv in raw.items():
+                g = str(g).strip()[:12]
+                try:
+                    vals = self._clean(gv)
+                except (TypeError, ValueError, AttributeError):
+                    left += 1
+                    continue
+                if not g:
+                    left += 1
+                elif g in target:  # in place: profiles[] may be this very dict
+                    target[g].clear()
+                    target[g].update(vals)
+                    replaced += 1
+                elif len(target) < MAX_GUNS:
+                    target[g] = vals
+                    added += 1
+                else:
+                    left += 1
+            if not target:  # a new profile nothing could go into
+                del self.guns[pname], self.gun[pname], self.gun_keys[pname]
+                continue
+            if self.gun.get(pname) not in target:
+                self.gun[pname] = next(iter(target))
+            self.profiles[pname] = target[self.gun[pname]]
+        self._assign(self._in_range(self.profiles[self.active]))
+        self._store()
+        self.bump()
+        return added, replaced, left
+
     @_locked
     def add_gun(self, name):
         """New gun in the profile in use, a copy of the gun in use."""
@@ -1497,6 +1556,9 @@ class MacroWorker(threading.Thread):
         # "settling" (the screen is a bit behind: waiting for the spray's
         # last frames).
         self.rec_screen = False
+        self.rec_correct = False  # screen, with the macro pulling: fixes the pattern in use
+        self.rec_sent = []     # the macro's moves during this spray: (time, dx, dy)
+        self.rec_left = []     # correcting: how far the aim still moved, per spray (px)
         self.cap = None
         self.cal = None        # screen.Calibration
         self.cal_t0 = 0.0
@@ -1598,7 +1660,16 @@ class MacroWorker(threading.Thread):
         self.rec_takes = []
         self.rec_step = self.s.step_ms
         self.skip_press = self.held_before  # wait for a new press
-        self.rec_screen = self.s.rec_source == "screen"
+        self.rec_screen = self.s.rec_source in ("screen", "correct")
+        self.rec_correct = self.s.rec_source == "correct"
+        self.rec_left = []
+        if self.rec_correct and not (self.caps and self.s.enabled):
+            self._stop_recording()
+            m.beep(*BEEP_FAIL)
+            arm = key_name(self.s.keys["arm"])
+            self._record_said(f"Correcting needs the macro armed: turn on {arm} first",
+                              f"Arm the macro ({arm}) to correct")
+            return
         if self.rec_screen:
             cap = self.screen_factory()
             if not cap.start():
@@ -1610,6 +1681,12 @@ class MacroWorker(threading.Thread):
             self.record = "aim"
             self.still_since = self.next_still = time.perf_counter()
             aim = "" if self.s.hip else " and hold right click (aim down sights)"
+            if self.rec_correct:
+                self._record_said(f"Correct the pattern: aim at a wall{aim}, and hold still. "
+                                  f"The macro moves your aim a bit to measure, then beeps "
+                                  f"twice: spray without touching the mouse, the macro pulls",
+                                  f"Aim at a wall{aim}, hold still, wait for two beeps")
+                return
             self._record_said(f"Record from the screen: aim at a wall{aim}, and hold still. "
                               f"The macro moves your aim a bit to measure, then beeps twice: "
                               f"spray without touching the mouse",
@@ -1723,7 +1800,14 @@ class MacroWorker(threading.Thread):
         t0 = self.rec_t0
         frames = self.cap.since(t0 + self.cal.lag - 0.2)
         user = [(t0 + dt, dx, dy) for dt, dx, dy in self.raw.since(t0, self.rec_end)]
-        samples = screen.recoil_samples(frames, self.cal, t0, self.rec_end, user)
+        view = screen.camera(frames, self.cal)
+        if self.rec_correct:
+            # What the macro's pull left over, then the whole recoil: the
+            # camera's moves minus yours and the macro's.
+            left = screen.recoil_samples(frames, self.cal, t0, self.rec_end, user, view)
+            self.rec_left.append(screen.furthest(left, self.cal))
+            user = user + self.rec_sent
+        samples = screen.recoil_samples(frames, self.cal, t0, self.rec_end, user, view)
         return samples, self.rec_ms, self.rec_mult
 
     def _finish_recording(self, why=""):
@@ -1738,7 +1822,10 @@ class MacroWorker(threading.Thread):
             text += f". Overshoots taken out: up to {info['cleaned_px']:.0f} px"
         if n > 1:
             text += f". Your sprays differed by up to {info['spread_px']:.0f} px"
-        if self.rec_screen:
+        if self.rec_correct and self.rec_left:
+            text += (f" (corrected from the screen: the aim still moved up to "
+                     f"{self.rec_left[-1]:.0f} px with the pattern before)")
+        elif self.rec_screen:
             text += " (from the screen)"
         stop = info["limit_ms"] / 1000  # the gun recorded for, maybe not the one in use now
         text += f". Stops after {stop:.1f} s, where you stopped"
@@ -1775,6 +1862,7 @@ class MacroWorker(threading.Thread):
                     self.rec_for, self.rec_step = here, s.step_ms
                 self.record = "recording"
                 self.rec_t0 = t
+                self.rec_sent = []
                 self.rec_mult = s.mult(self.ads, self.crouched)
                 self.spray_ms = 0.0
                 self._record_said("Recording\u2026", "Recording\u2026 let go to finish")
@@ -1825,6 +1913,13 @@ class MacroWorker(threading.Thread):
             self._finish_recording()
             return
         key = key_name(s.keys["record"])
+        if self.rec_correct:
+            self._record_said(f"Pass {n} of {REC_TAKES} saved: the aim still moved up to "
+                              f"{self.rec_left[-1]:.0f} px. Reload and spray again to check the "
+                              f"new pattern, or press {key} to finish",
+                              f"Pass {n}: aim moved up to {self.rec_left[-1]:.0f} px. "
+                              f"Spray again, or Finish")
+            return
         if self.rec_screen:
             self._record_said(f"Spray {n} of {REC_TAKES} saved. Reload, aim at a wall and spray "
                               f"again without touching the mouse, or press {key} to finish",
@@ -1891,7 +1986,8 @@ class MacroWorker(threading.Thread):
             fire = trigger and not self.skip_press
             if self.record is not None:
                 self._record_pass(t, fire)
-                fire = False
+                # Correcting from the screen: the macro pulls while you spray.
+                fire = fire and self.rec_correct and self.record == "recording"
             active = s.enabled and self.caps and fire
             self.pulling = active
 
@@ -1933,6 +2029,8 @@ class MacroWorker(threading.Thread):
             if sx or sy:
                 try:
                     m.move_rel(sx, sy)
+                    if self.record == "recording":
+                        self.rec_sent.append((t, sx, sy))
                     if blocked:
                         self.error = ""
                         blocked = False
@@ -2207,11 +2305,14 @@ class Hud:
 # Presets in the pattern graph's right-click menu: (label, points).
 PATTERN_HINT = "Drag \u00b7 double-click adds \u00b7 right-click for more"
 REC_SOURCE_LABELS = {"mouse": "Record from your hand (you pull against the recoil)",
-                     "screen": "Record from the screen (the game's own recoil)"}
+                     "screen": "Record from the screen (the game's own recoil)",
+                     "correct": "Correct the pattern from the screen (the macro pulls)"}
 REC_SOURCE_HINTS = {
     "mouse": "Record from your hand: spray and pull against the recoil",
     "screen": "From the screen: aim at a wall, hold still, then spray without touching "
               "the mouse",
+    "correct": "Correct: like from the screen, but the macro pulls; what's left over fixes "
+               "the pattern",
 }
 
 CURVE_PRESETS = (
@@ -2847,7 +2948,8 @@ class App:
             state = "finish"
         if (state, self.s.rec_source) != self.rec_shown:
             self.rec_shown = (state, self.s.rec_source)
-            idle = "\u25cf Rec screen" if self.s.rec_source == "screen" else "\u25cf Record"
+            idle = {"screen": "\u25cf Rec screen", "correct": "\u25cf Correct"}.get(
+                self.s.rec_source, "\u25cf Record")
             text = {"armed": "\u25cf Fire now", "recording": "\u25cf Recording",
                     "settling": "\u25cf Recording", "aim": "\u25cf Hold still",
                     "calibrating": "\u25cf Measuring",
@@ -3237,7 +3339,9 @@ class App:
         note(left, row + 1, "Where Record gets the pattern from (also on a right-click\n"
                             "on Record). From the screen: aim at a wall, hold still while\n"
                             "the macro moves your aim a bit to measure, then spray\n"
-                            "without touching the mouse. Records the main screen.")
+                            "without touching the mouse. Records the main screen.\n"
+                            "Correct: the same, but armed, with the macro pulling: what\n"
+                            "the pull didn't hold is measured and the pattern fixed.")
         self.rec_source_box = tk.StringVar(value=s.rec_source)
         for i, src in enumerate(REC_SOURCES):
             tk.Radiobutton(left, text=REC_SOURCE_LABELS[src], value=src,
@@ -3245,6 +3349,20 @@ class App:
                            font=(FONT, 9),
                            command=lambda src=src: self._set_rec_source(src)).grid(
                 row=row + 2 + i, column=0, columnspan=2, sticky="w")
+
+        row += 2 + len(REC_SOURCES)
+        title(left, row, "Patterns file", 14)
+        note(left, row + 1, "Back up every profile's guns to a file, or bring them back\n"
+                            "(or someone else's): a gun with the same name is replaced.")
+        buttons = tk.Frame(left, bg=CARD)
+        buttons.grid(row=row + 2, column=0, columnspan=2, sticky="w")
+        tk.Button(buttons, text="Back up to a file\u2026", command=self._export_patterns).pack(
+            side="left")
+        tk.Button(buttons, text="Import from a file\u2026", command=self._import_patterns).pack(
+            side="left", padx=(8, 0))
+        self.file_note = tk.Label(left, text="", bg=CARD, fg=MUTED, font=(FONT, 8),
+                                  justify="left", wraplength=320)
+        self.file_note.grid(row=row + 3, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         self.mult_boxes = []
 
@@ -3310,6 +3428,49 @@ class App:
                        activebackground=CARD, font=(FONT, 9), wraplength=300,
                        justify="left").grid(row=row + 1, column=0, columnspan=2, sticky="w")
         self._refresh_settings()
+
+    def _export_patterns(self, path=None):
+        path = path or filedialog.asksaveasfilename(
+            parent=self.settings_win, title="Back up patterns", defaultextension=".json",
+            initialfile="attack shark patterns.json", filetypes=[("Patterns", "*.json")])
+        if not path:
+            return
+        data = self.s.export_patterns()
+        guns = sum(len(p["guns"]) for p in data["profiles"].values())
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+        except OSError as exc:
+            self.file_note.config(text=f"Couldn't save: {exc}", fg=RED)
+            return
+        self.file_note.config(text=f"Saved {guns} guns to {os.path.basename(path)}", fg=MUTED)
+
+    def _import_patterns(self, path=None):
+        path = path or filedialog.askopenfilename(
+            parent=self.settings_win, title="Import patterns",
+            filetypes=[("Patterns", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and "attack_shark_patterns" not in data and "profiles" in data:
+                # a settings.json works too: its profiles hold their guns
+                data = {"profiles": {p: {"guns": v.get("guns") or {FIRST_GUN: v}}
+                                     for p, v in data["profiles"].items() if isinstance(v, dict)}}
+            # Keep the settings as they were, in case this isn't what you wanted.
+            self.s.save()
+            if os.path.exists(SETTINGS_PATH):
+                shutil.copyfile(SETTINGS_PATH, SETTINGS_PATH + ".before-import")
+            added, replaced, left = self.s.import_patterns(data)
+        except (OSError, ValueError, AttributeError) as exc:
+            self.file_note.config(text=f"Couldn't import: {exc}", fg=RED)
+            return
+        text = f"Imported: {added} new, {replaced} replaced"
+        if left:
+            text += f", {left} left out (too many guns or profiles)"
+        self.file_note.config(text=text + ". The settings from before are in "
+                                          "settings.json.before-import", fg=MUTED)
 
     def _apply_mult(self, var, get, put):
         """A multiplier typed or stepped in Settings: keep it in range, or
