@@ -551,6 +551,7 @@ class MacroWorker(threading.Thread):
 
     def run(self):
         m.raise_thread_priority()
+        m.disable_power_throttling()
         m.winmm.timeBeginPeriod(1)
         try:
             while not self.stop_event.is_set():
