@@ -186,13 +186,16 @@ class AimSettingsTest(unittest.TestCase):
 
     def test_older_hotkeys_keep_their_keys_when_f3_is_taken(self):
         keys = dict(ui.DEFAULT_KEYS)
-        del keys["scope"]
+        for newer in ("scope", "next_gun", "record"):  # a file from before them
+            del keys[newer]
         keys["reset"] = 0x72  # the owner had put Reset on F3
         self.write({"active": "A", "profiles": {"A": {}}, "keys": keys})
         s = ui.Settings()
         s.load()
         self.assertEqual(s.keys["reset"], 0x72)
         self.assertEqual(s.keys["scope"], 0x71)  # F2, the next free spare
+        self.assertEqual(s.keys["next_gun"], 0x70)  # its F2 went to scope: F1
+        self.assertEqual(s.keys["record"], 0x2D)  # Insert was free
         self.assertEqual(len(set(s.keys.values())), len(s.keys))
 
 

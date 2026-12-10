@@ -137,9 +137,11 @@ def run_condition(seconds, load, app_mode=False, spray=None):
     def move_rel(dx, dy):
         moves.append((time.perf_counter(), dx, dy))
 
-    saved = (ui.time, m.is_pressed, m.is_toggled, m.move_rel, ui.SETTINGS_PATH)
+    saved = (ui.time, m.is_pressed, m.is_toggled, m.move_rel, ui.SETTINGS_PATH,
+             m.foreground_is_own)
     ui.time, m.is_pressed, m.move_rel = rec, is_pressed, move_rel
     m.is_toggled = lambda vk: True  # armed
+    m.foreground_is_own = lambda: False  # the console in front is not "the game"
     tmp = tempfile.mkdtemp()
     try:
         root = tk.Tk()
@@ -177,7 +179,8 @@ def run_condition(seconds, load, app_mode=False, spray=None):
             worker.join(2.0)
             root.destroy()
     finally:
-        ui.time, m.is_pressed, m.is_toggled, m.move_rel, ui.SETTINGS_PATH = saved
+        (ui.time, m.is_pressed, m.is_toggled, m.move_rel, ui.SETTINGS_PATH,
+         m.foreground_is_own) = saved
         for p in procs:
             p.terminate()
         shutil.rmtree(tmp, ignore_errors=True)

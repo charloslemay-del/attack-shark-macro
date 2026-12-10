@@ -167,6 +167,17 @@ def foreground_exe() -> str:
     return window_exe(user32.GetForegroundWindow())
 
 
+def foreground_is_own() -> bool:
+    """True if the window in front is this program's own (its window, or a
+    dialog of it), so a click there is meant for it, not the game."""
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return False
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value == kernel32.GetCurrentProcessId()
+
+
 def open_window_exes() -> list:
     """Programs that have a visible, titled main window, sorted, no repeats."""
     found = set()

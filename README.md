@@ -23,7 +23,7 @@ These are the defaults. To change any of them (the arm key too), click **⚙ Set
 | Key | What it does |
 |---|---|
 | **Caps Lock** (on) | Arms the macro. Off means standby. |
-| **Right Click + Left Click** (held) | Pulls the mouse while Caps Lock is on |
+| **Right Click + Left Click** (held) | Pulls the mouse while Caps Lock is on (with hip fire on, Left Click alone pulls too) |
 | **F4 / Shift+F4** | Next / previous profile (window only) |
 | **F5** | Reset all settings to defaults |
 | **F6** | Toggle small random horizontal jitter on/off |
@@ -31,12 +31,17 @@ These are the defaults. To change any of them (the arm key too), click **⚙ Set
 | **F9 / F10** | Horizontal pull left / right (0.25 steps, -10 to 10) |
 | **F11 / F12** | Pull slower / faster (step interval +/- 10 ms, 10 to 1000 ms) |
 | **F3 / Shift+F3** | Next / previous scope (1x, 2x, 3x, 4x, 6x), each with its own pull multiplier |
+| **F2 / Shift+F2** | Next / previous gun of the profile |
+| **Insert** | Record a pattern (press again to cancel) |
+| Your weapon keys (say **1**, **2**) | Pick that gun, while armed, if you set them (see Guns) |
+| **Ctrl** (held) | Crouch: the pull is x the crouch multiplier (1.00 = no change; key and tap-to-toggle in Settings) |
 
 Defaults: horizontal 0, vertical 0.5, step = 100 ms (about 5 px per second down), jitter off. Each move is capped at 3 px for safety.
 
 ## Window (`run_ui.bat`)
 
 - **Profiles**: one set of values per game. Click to switch, `+` to add, right-click to rename/delete, F4 / Shift+F4 or Ctrl+1-5 to switch. Everything is saved to `settings.json` automatically.
+- **Guns** (the row under the profiles): each profile holds up to 6 guns, and every gun keeps its own pull settings and spray pattern. Click a gun to use it, `+` to add one (a copy of the gun in use), right-click to rename or delete it. F2 / Shift+F2 goes through them. Right-click a gun, **Set weapon key…**, and press the key you pick that gun with in the game (say 1): while the macro is armed, pressing it switches here too, so the pattern follows your weapon. Switching with the mouse wheel isn't picked up (only keys and buttons can be read). A file from before guns loads as one gun, `Gun 1`.
 - **Pull settings**: vertical pull, horizontal pull and how often it moves. The note next to the title shows the speed at full strength; it turns red if the pattern ever asks for more than ~1000 px/s, which the 3 px per move safety cap can't keep up with.
 - **Spray pattern** card (saved per profile). Everything here starts over each time you fire.
   - The **graph** is the recoil pattern: time goes across, and the line shows how the pull changes during a spray. Two tabs:
@@ -49,7 +54,12 @@ Defaults: horizontal 0, vertical 0.5, step = 100 ms (about 5 px per second down)
   - *Start delay*: no pull for the first few ms after you fire, since most guns don't kick until the second shot.
   - *Stop after*: stop pulling after this long (off = never), about when the magazine runs out, so holding the buttons doesn't drag your aim into the floor.
   - Profiles made with the older *Change after* / *Then pull at* sliders load as the same pattern (three points), so they pull exactly as before.
+  - **● Record** makes the pattern for you. Click it (or press Insert in the game), then spray once while pulling against the recoil by hand, like you would without the macro. When you let go, the macro turns how your mouse moved into *Vertical pull*, the *Strength* curve and the *Sideways* pattern (Horizontal goes to 0, Start delay to 0; up to 5 s). The message under the graph says how close the new pattern's path is to yours. It doesn't pull while recording, and you don't have to arm it first. It reads the real mouse (raw input), so your own movement counts and the macro's doesn't; the multiplier in use (scope, hip fire, crouch) is taken out. If you started pulling late, the graph shows that too: drag the first points up. Ctrl+Z puts the old pattern back.
 - **Aim** (Settings window, for every profile): a *sensitivity multiplier* (changed your in-game sens to half? set 2) and a pull multiplier per *scope*. Switch scopes with F3; the current one shows in the status card.
+- **Crouch and hip fire** (Settings window, for every profile):
+  - *Crouch key* (Ctrl by default; Shift, Alt, C and so on work) and *Crouch multiplier*: while crouched the pull is multiplied by it, since most guns kick less crouched (try 0.70). *Tap to crouch* is for games where the key toggles crouching. A toggle can get out of step if the game stands you up (jumping, sprinting): tap twice to fix it.
+  - *Hip fire*: Left Click alone pulls too, multiplied by the *Hip fire multiplier* instead of the scope's. Aim in the middle of a spray and it switches to the scope's multiplier.
+  - A click that starts with the macro's own window in front never pulls, so with hip fire on you can still use the sliders while armed.
 - **Auto switch**: right-click a profile, **Link to a game…**, and pick the game (start it first) or type its .exe name. When that game comes to the front, the profile switches by itself (green dot on the chip). F4 still works inside the game.
 - **Tray**: minimizing hides the window to the system tray (next to the clock). Click the tray icon to bring it back; right-click it to switch the macro on/off or quit. Turn this off in **⚙ Settings**.
 - **HUD** pill: when a hotkey changes something in game, the new value shows briefly at the top of the screen (windowed/borderless games only; it never takes focus).
@@ -63,6 +73,7 @@ To stop it, close the window.
 - `ui.py`: the window and the pull loop
 - `macro.py`: Windows helpers it uses (keys, mouse moves, limits, which program is in front)
 - `tray.py`: the system tray icon
+- `rawmouse.py`: reads the real mouse's movement for recording a pattern
 - `Attack Shark Macro.pyw`, `run_ui.bat`: start it without a console
 - `AttackSharkMacroUI.spec`: build file. `py -m PyInstaller --clean AttackSharkMacroUI.spec` makes `dist\AttackSharkMacroUI.exe`, which is copied to `Attack Shark Macro.exe`.
 - `IMPROVEMENTS.md`: log of fixes and measurements

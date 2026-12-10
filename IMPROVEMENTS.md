@@ -249,9 +249,64 @@ real mouse or keyboard.
   Timing is the same within noise, CPU is a little lower, and the busiest
   pattern costs no more CPU than a plain pull. Tests: 203 (43 more than before).
 
+## Guns, crouch, hip fire, record a pattern (owner: "do the 3 first")
+- **Guns:** every profile holds up to 6 guns, each with its own pull
+  settings and pattern (a row of chips under the profiles). F2 / Shift+F2
+  goes through them, and a gun can have a weapon key (your key for it in
+  the game, say 1) that picks it while armed, so the pattern follows the
+  weapon in your hands. settings.json keeps the gun in use's values at the
+  top of each profile, where older versions read them, plus every gun's;
+  older files load as one gun. A weapon key that is also a hotkey or the
+  crouch key is dropped on load (the hotkey wins).
+- **Crouch and hip fire** (Settings window, now two columns): a crouch key
+  (held, or tap to toggle) multiplies the pull while crouched; hip fire
+  pulls on left click alone with its own multiplier instead of the
+  scope's, and aiming in mid-spray switches to the scope's. A click that
+  starts with the macro's own window in front never pulls (with hip fire
+  on, every slider click would have pulled the mouse down).
+- **Record a pattern:** `rawmouse.py` reads the real mouse with Windows raw
+  input (works while the game is in front; the macro's own SendInput moves
+  and absolute moves are left out). Click Record or press Insert, spray
+  once countering the recoil by hand; on release the moves are added up
+  per 10 ms, smoothed (130 ms triangle, weighted by bin width, which takes
+  out most 8-12 Hz hand shake), and fitted with up to 12 points per tab:
+  each new point goes where the lines miss a 170 ms-smoothed copy most,
+  at least 50 ms from the others, and the values are a least-squares fit
+  (which keeps the total distance). Vertical pull is the average speed,
+  raised if the curve would need more than 200%; the step interval gets
+  shorter if the pull would pass 20. The multiplier in use while recording
+  is taken out. The result is applied as one change, so Ctrl+Z undoes it.
+- **How close a recording gets** (synthetic hands in `test_record.py` and
+  a scratch script: kick-then-settle, late start, step, left/right zigzag;
+  worst distance between the new pattern's path and the recorded path):
+
+  | hand | worst miss |
+  |---|---|
+  | steady, no shake | 2-3 px |
+  | 9 Hz shake (about 2 px) | 3.6-5.8 px |
+  | heavy noise + shake | 6.4-8.6 px (the recording wanders that much itself) |
+
+  Tried and dropped: points on the raw values (they landed on shake peaks:
+  10-15 px misses), a least-squares fit on positions (no better), and
+  nudging points left/right after placing them (better on clean input,
+  worse on shaky input).
+- **Found while testing:**
+  1. On Windows `test_preset_and_mirror` hung forever: a posted Tk menu
+     waits for a click there. GUI tests now build menus without posting.
+  2. Newer hotkeys picked their spare key counting the defaults of the
+     other newer hotkeys as taken, so a file from before F3 got F1 for the
+     scope instead of F2. Older newer hotkeys pick first now.
+- **Measured** (`bench_pull.py --app --only idle`, Linux container, 2 runs
+  each): lateness mean 0.80 / 0.88 ms (main) vs 0.86 / 0.75 ms (branch),
+  CPU 3.2% vs 3.3-3.4%. Same within noise; the extra key reads (gun keys,
+  crouch key, left click for hip fire) cost about 0.1% at most.
+- Tests: 287 (84 more).
+
 ## Ideas for next cycles (ranked)
-1. Crouch multiplier (offered, not picked yet); hip-fire mode.
-2. Copy a pattern from one profile to another; import/export a pattern
-   as text to share it.
-3. Speeds above ~1000 px/s fall short when Windows wakes the thread late
+1. Copy a pattern from one gun or profile to another; import/export a
+   pattern as text to share it.
+2. Record: trim a late start automatically (the graph shows it now, and you
+   can drag it).
+3. Switch guns with the mouse wheel (needs a low-level mouse hook).
+4. Speeds above ~1000 px/s fall short when Windows wakes the thread late
    (3 px per-move cap). Fixing it means loosening the safety cap. Owner's call.

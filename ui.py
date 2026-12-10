@@ -24,6 +24,7 @@ import tkinter as tk
 from tkinter import simpledialog
 
 import macro as m
+import rawmouse
 import tray as tray_mod
 
 # ---------------------------------------------------------------- settings
@@ -342,8 +343,189 @@ def clean_pattern(points, lo, hi, snap):
     return tuple(pts[:PATTERN_MAX_POINTS])
 
 
+# ------------------------------------------------------ record a pattern
+# You spray once and pull against the recoil by hand; the mouse's own
+# movement (raw input) becomes the pull, the Strength curve and the
+# Sideways pattern.
+REC_BIN_MS = PATTERN_T_STEP   # moves are added up per 10 ms, the pattern's grid
+REC_MIN_MS = 250.0            # shorter is a click, not a spray
+REC_MIN_COUNTS = 5            # the mouse hardly moved: nothing to learn
+REC_SMOOTH_DATA = 6           # bins each side: 130 ms, takes out most hand shake (8-12 Hz)
+REC_SMOOTH = 8                # ... and 170 ms for where the lines miss most
+REC_GAP = 5                   # bins between pattern points at least (50 ms)
+REC_TOL_PCT = 4.0             # how close the Strength points follow what you did
+REC_TOL_SIDE = 0.05           # ... and the Sideways points (px per step)
+
+
+def _smooth(values, radius=REC_SMOOTH, widths=None):
+    """Moving average with triangle weights (1 2 .. radius+1 .. 2 1), each
+    value also counting its bin's width (the first and last are short)."""
+    n = len(values)
+    out = []
+    for i in range(n):
+        tot = wsum = 0.0
+        for j in range(max(0, i - radius), min(n, i + radius + 1)):
+            w = (radius + 1 - abs(i - j)) * (widths[j] if widths else 1.0)
+            tot += w * values[j]
+            wsum += w
+        out.append(tot / wsum)
+    return out
+
+
+def _line_fit(values, weights, knots):
+    """Values at `knots` (indexes) for straight lines between them that
+    fit `values` best (least squares, each value counting `weights`).
+    The total (sum of value x weight) comes out the same, so a pull made
+    from it covers the same ground."""
+    m_ = len(knots)
+    if m_ == 1:
+        return [sum(v * w for v, w in zip(values, weights)) / sum(weights)]
+    # Each value is shared by the two knots around it (hat functions):
+    # the normal equations are tridiagonal.
+    diag, off, rhs = [0.0] * m_, [0.0] * m_, [0.0] * m_
+    for j in range(m_ - 1):
+        a, b = knots[j], knots[j + 1]
+        for i in range(a, b + (j == m_ - 2)):
+            u = (i - a) / (b - a)
+            w, v = weights[i], values[i]
+            diag[j] += w * (1 - u) ** 2
+            diag[j + 1] += w * u * u
+            off[j] += w * u * (1 - u)
+            rhs[j] += w * (1 - u) * v
+            rhs[j + 1] += w * u * v
+    # Thomas algorithm
+    c, d = [0.0] * m_, [0.0] * m_
+    for j in range(m_):
+        den = diag[j] - (off[j - 1] * c[j - 1] if j else 0.0)
+        c[j] = off[j] / den if j < m_ - 1 else 0.0
+        d[j] = (rhs[j] - (off[j - 1] * d[j - 1] if j else 0.0)) / den
+    out = [0.0] * m_
+    for j in range(m_ - 1, -1, -1):
+        out[j] = d[j] - (c[j] * out[j + 1] if j < m_ - 1 else 0.0)
+    return out
+
+
+def _fit_points(values, weights, tol, max_points=PATTERN_MAX_POINTS):
+    """At most `max_points` (index, value) points that, joined by straight
+    lines, follow `values` within `tol` (or as close as that many points
+    get): each new point goes where the lines miss most, at least REC_GAP
+    from the others, and the values are the lines' best fit."""
+    n = len(values)
+    if n == 1:
+        return [(0, values[0])]
+    knots = [0, n - 1]
+    while True:
+        fit = _line_fit(values, weights, knots)
+        if len(knots) >= max_points:
+            break
+        # How far the lines are off, smoothed so hand shake doesn't count.
+        miss = [0.0] * n
+        for j in range(len(knots) - 1):
+            a, b = knots[j], knots[j + 1]
+            for i in range(a, b + 1):
+                miss[i] = values[i] - (fit[j] + (fit[j + 1] - fit[j]) * (i - a) / (b - a))
+        miss = _smooth(miss)
+        worst, at = tol, None
+        for j in range(len(knots) - 1):
+            a, b = knots[j], knots[j + 1]
+            for i in range(a + REC_GAP, b - REC_GAP + 1):
+                if abs(miss[i]) > worst:
+                    worst, at = abs(miss[i]), i
+        if at is None:
+            break
+        bisect.insort(knots, at)
+    return list(zip(knots, fit))
+
+
+def pattern_from_recording(samples, ms, step_ms, mult=1.0):
+    """Pull values that redo a spray you countered by hand.
+
+    `samples`: (ms after you started firing, dx, dy) for every move of the
+    mouse; `ms`: how long you fired; `step_ms`: your Step interval (kept
+    unless the pull is too strong for the slider); `mult`: the multiplier
+    in use while you recorded (the pull gets it on top, so it is taken out).
+
+    Vertical pull becomes your average speed (or half your fastest, so the
+    curve stays within 200%), Strength the way your speed changed, and
+    Sideways your left/right movement (Horizontal 0). Start delay goes to
+    0: the pattern starts when you did. Returns (values for Settings.set,
+    info), or None if it was too short or the mouse hardly moved.
+    """
+    ms = min(float(ms), PATTERN_T_MAX)
+    if ms < REC_MIN_MS or not mult > 0:
+        return None
+    moves = [(t, dx, dy) for t, dx, dy in samples if 0 <= t < ms]
+    if sum(abs(dx) + abs(dy) for _t, dx, dy in moves) < REC_MIN_COUNTS:
+        return None
+    total_x = sum(dx for _t, dx, _dy in moves)
+    total_y = sum(dy for _t, _dx, dy in moves)
+    # Bin k is the speed around k*10 ms: from k*10-5 to k*10+5 (cut to the
+    # recording), in px per ms of the pull before the multiplier.
+    n = int(ms // REC_BIN_MS) + 1
+    bx, by = [0.0] * n, [0.0] * n
+    for t, dx, dy in moves:
+        k = min(n - 1, int((t + REC_BIN_MS / 2) // REC_BIN_MS))
+        bx[k] += dx
+        by[k] += dy
+    width = [min((k + 0.5) * REC_BIN_MS, ms) - max((k - 0.5) * REC_BIN_MS, 0.0)
+             for k in range(n)]
+    width[-1] = ms - max((n - 1.5) * REC_BIN_MS, 0.0)
+    vx = _smooth([bx[k] / width[k] / mult for k in range(n)], REC_SMOOTH_DATA, width)
+    vy = _smooth([by[k] / width[k] / mult for k in range(n)], REC_SMOOTH_DATA, width)
+
+    step = float(round(_clamp(step_ms, m.MIN_STEP_MS, m.MAX_STEP_MS)))
+    pull_y, curve = 0.0, ()
+    mean_y, peak_y = total_y / mult / ms, max(vy)
+    if mean_y > 0 and peak_y > 0:
+        base = max(mean_y, peak_y * 100.0 / STRENGTH_MAX)  # px per ms at 100%
+        strength = [v / base * 100.0 for v in vy]
+        curve = tuple((k * REC_BIN_MS, float(round(_clamp(v, STRENGTH_MIN, STRENGTH_MAX))))
+                      for k, v in _fit_points(strength, width, REC_TOL_PCT))
+        if all(abs(v - 100.0) <= REC_TOL_PCT for _t, v in curve):
+            curve = ()
+        # Straight lines between the points cover a bit more or less
+        # ground than you did: the pull makes up for it.
+        fitted = Spray(0.0, base, 1.0, curve=curve).moved(0.0, ms)[1]
+        pull_y = base * step * (total_y / mult) / fitted if fitted > 0 else base * step
+    if pull_y > Y_MAX:  # stronger than the slider goes: a shorter step interval
+        shorter = max(m.MIN_STEP_MS, math.floor(step * Y_MAX / pull_y))
+        pull_y *= shorter / step
+        step = float(shorter)
+    too_fast = pull_y > Y_MAX
+    pull_y = round(min(pull_y, Y_MAX), 2)
+
+    side = [v * step for v in vx]  # px per step
+    drift = tuple((k * REC_BIN_MS, round(_clamp(v, DRIFT_MIN, DRIFT_MAX), 2))
+                  for k, v in _fit_points(side, width, REC_TOL_SIDE))
+    if all(abs(v) < REC_TOL_SIDE for _t, v in drift):
+        drift = ()
+    vals = {"pull_x": 0.0, "pull_y": pull_y, "step_ms": step, "curve": curve,
+            "drift": drift, "delay_ms": 0.0}
+
+    # How far the pull's path gets from yours, checked every 10 ms.
+    path = pull_path(0.0, pull_y, step, ms / 1000.0, 1.0, mult, curve=curve, drift=drift)
+    mine = sorted(moves)
+    err = 0.0
+    x = y = 0
+    i = 0
+    for j in range(0, len(path), int(REC_BIN_MS)):
+        while i < len(mine) and mine[i][0] < j:
+            x += mine[i][1]
+            y += mine[i][2]
+            i += 1
+        px, py = path[j]
+        err = max(err, math.hypot(px - x, py - y))
+    info = {"ms": ms, "right": total_x, "down": total_y, "error_px": err,
+            "points": (len(curve), len(drift)), "too_fast": too_fast}
+    return vals, info
+
+
 FIELDS = ("pull_x", "pull_y", "step_ms", "jitter", "curve", "drift", "delay_ms", "limit_ms")
 MAX_PROFILES = 5
+# Guns: inside each profile (one per game), one set of the values above per
+# weapon, switched with the next-gun hotkey or the game's own weapon keys.
+MAX_GUNS = 6
+FIRST_GUN = "Gun 1"
 
 # ---------------------------------------------------------------- hotkeys
 
@@ -360,11 +542,13 @@ ACTIONS = (
     ("slower", "Slower (interval +10 ms)", m.VK_F11),
     ("faster", "Faster (interval -10 ms)", m.VK_F12),
     ("scope", "Next scope (with Shift: back)", 0x72),  # F3
+    ("next_gun", "Next gun (with Shift: back)", 0x71),  # F2
+    ("record", "Record a pattern / cancel", 0x2D),  # Insert
 )
 DEFAULT_KEYS = {a: vk for a, _, vk in ACTIONS}
 # Hotkeys added after settings.json had hotkeys. If an older file already
 # uses one's default key, it gets the first of SPARE_KEYS that is free.
-NEWER_ACTIONS = ("scope",)
+NEWER_ACTIONS = ("scope", "next_gun", "record")
 SPARE_KEYS = (0x72, 0x71, 0x70, 0x2D, 0x24, 0x21, 0x23, 0x22, 0x13)
 LOCK_KEYS = (m.VK_CAPITAL, 0x90, 0x91)  # Caps, Num, Scroll Lock: armed while the light is on
 VK_ESCAPE = 0x1B
@@ -373,10 +557,17 @@ VK_ESCAPE = 0x1B
 NOT_HOTKEYS = {0x01, 0x02, 0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
                0x5B, 0x5C, VK_ESCAPE}
 CAPTURE_KEYS = tuple(vk for vk in range(0x03, 0xFF) if vk not in NOT_HOTKEYS - {VK_ESCAPE})
+# Crouch: a key you hold (or tap, if it toggles) in the game; Shift, Ctrl
+# and Alt are fine here because it is read, not used as a hotkey.
+VK_CONTROL = 0x11
+NOT_CROUCH_KEYS = {0x01, 0x02, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C, VK_ESCAPE}
+CROUCH_CAPTURE_KEYS = tuple(vk for vk in range(0x03, 0xFF)
+                            if vk not in NOT_CROUCH_KEYS - {VK_ESCAPE})
 
 _KEY_NAMES = {
     0x03: "Break", 0x04: "Middle mouse", 0x05: "Mouse 4", 0x06: "Mouse 5",
-    0x08: "Backspace", 0x09: "Tab", 0x0D: "Enter", 0x13: "Pause", 0x14: "Caps Lock",
+    0x08: "Backspace", 0x09: "Tab", 0x0D: "Enter", 0x10: "Shift", 0x11: "Ctrl", 0x12: "Alt",
+    0x13: "Pause", 0x14: "Caps Lock",
     0x20: "Space", 0x21: "Page Up", 0x22: "Page Down", 0x23: "End", 0x24: "Home",
     0x25: "Left", 0x26: "Up", 0x27: "Right", 0x28: "Down", 0x2C: "Print Screen",
     0x2D: "Insert", 0x2E: "Delete", 0x5D: "Menu", 0x6A: "Num *", 0x6B: "Num +",
@@ -429,8 +620,11 @@ class Settings:
     a profile's values into another profile half way through a switch.
     `version` goes up on every change so the UI knows when to redraw.
 
-    Settings live in named profiles (one per game, say). Every change goes
-    into the active profile and is saved to settings.json shortly after.
+    Settings live in named profiles (one per game, say), each with one or
+    more guns: every gun has its own pull values (FIELDS). `profiles[p]`
+    is always the values of profile p's gun in use (`gun[p]`), and
+    `guns[p]` holds every gun's. Every change goes into the gun in use
+    and is saved to settings.json shortly after.
     """
 
     def __init__(self):
@@ -443,19 +637,31 @@ class Settings:
         self.active = "Default"
         self.profiles = {}
         self.links = {}          # profile name -> game exe ("game.exe"), for auto switch
+        self.guns = {}           # profile -> {gun name: values}
+        self.gun = {}            # profile -> gun in use
+        self.gun_keys = {}       # profile -> {gun name: key that picks it}
         self.keys = dict(DEFAULT_KEYS)
         # For every profile: sensitivity multiplier, scope in use, and the
         # pull multiplier for each scope.
         self.sens = 1.0
         self.scope = 0
         self.scope_mult = [1.0] * len(SCOPES)
+        # Crouching (key held, or tapped if it toggles) scales the pull by
+        # crouch_mult; hip fire pulls on left click alone, scaled by hip_mult
+        # instead of the scope's multiplier. 1.0 = no change.
+        self.crouch_key = VK_CONTROL
+        self.crouch_toggle = False
+        self.crouch_mult = 1.0
+        self.hip = False
+        self.hip_mult = 1.0
         # Choosing a new key: the window sets `capturing` to an action, the
         # macro thread puts the next key pressed in `captured`.
         self.capturing = None
         self.captured = None
         self._spray = (None, None)  # (what it was made from, Spray)
         self._defaults()
-        self.profiles[self.active] = self._snapshot()
+        self.gun[self.active] = FIRST_GUN
+        self._store()
         self.dirty = False
         # Undo: a checkpoint is taken once changes settle (see App._tick).
         self.history = []
@@ -465,7 +671,15 @@ class Settings:
         self.notice = (0, "")
 
     def _state(self):
-        return (self.active, self._snapshot())
+        return (self.active, self.gun.get(self.active), self._snapshot())
+
+    def _store(self):
+        """Put the current values into the profile and its gun in use."""
+        vals = self._snapshot()
+        self.profiles[self.active] = vals
+        gun = self.gun.setdefault(self.active, FIRST_GUN)
+        self.guns.setdefault(self.active, {})[gun] = vals
+        self.gun_keys.setdefault(self.active, {})
 
     def say(self, text):
         self.notice = (self.notice[0] + 1, text)
@@ -501,10 +715,11 @@ class Settings:
             "limit_ms": round(_clamp(float(vals["limit_ms"]), LIMIT_MIN, LIMIT_MAX), 0),
         }
 
-    def spray(self):
+    def spray(self, ads=True, crouch=False):
         """The Spray for the current values (made again only when they
-        change). The macro thread calls this on every pass."""
-        key = (self.pull_x, self.pull_y, self.step_ms, self.mult(), self.delay_ms,
+        change), aiming down sights or from the hip, standing or crouched.
+        The macro thread calls this on every pass."""
+        key = (self.pull_x, self.pull_y, self.step_ms, self.mult(ads, crouch), self.delay_ms,
                self.limit_ms, self.curve, self.drift)
         made = self._spray
         if made[0] != key:
@@ -519,7 +734,7 @@ class Settings:
     @_locked
     def reset(self):
         self._defaults()
-        self.profiles[self.active] = self._snapshot()
+        self._store()
         self.bump()
 
     @_locked
@@ -527,7 +742,7 @@ class Settings:
         vals = self._snapshot()
         vals.update(kw)
         self._assign(self._in_range(vals))
-        self.profiles[self.active] = self._snapshot()
+        self._store()
         self.bump()
 
     # --- profiles
@@ -560,11 +775,12 @@ class Settings:
     def undo(self):
         self.checkpoint()
         while self.history:
-            name, vals = self.history.pop()
-            if name in self.profiles:
+            name, gun, vals = self.history.pop()
+            if name in self.profiles and gun in self.guns.get(name, {}):
                 self.active = name
+                self.gun[name] = gun
                 self._apply(vals)
-                self.profiles[name] = self._snapshot()
+                self._store()
                 self.committed = self._state()
                 self.bump()
                 return True
@@ -572,10 +788,15 @@ class Settings:
 
     @_locked
     def add(self, name):
+        """New profile, a copy of the current one (all its guns)."""
         name = name.strip()[:16]
         if not name or name in self.profiles or len(self.profiles) >= MAX_PROFILES:
             return False
-        self.profiles[name] = self._snapshot()  # starts as a copy of the current one
+        old = self.active
+        self.guns[name] = dict(self.guns[old])
+        self.gun[name] = self.gun[old]
+        self.gun_keys[name] = dict(self.gun_keys.get(old, {}))
+        self.profiles[name] = self._snapshot()
         self.active = name
         self.bump()
         return True
@@ -586,8 +807,9 @@ class Settings:
         if not new or new in self.profiles or old not in self.profiles:
             return False
         self.profiles = {(new if k == old else k): v for k, v in self.profiles.items()}
-        if old in self.links:
-            self.links[new] = self.links.pop(old)
+        for table in (self.links, self.guns, self.gun, self.gun_keys):
+            if old in table:
+                table[new] = table.pop(old)
         if self.active == old:
             self.active = new
         self.bump()
@@ -598,9 +820,105 @@ class Settings:
         if name not in self.profiles or len(self.profiles) <= 1:
             return False
         del self.profiles[name]
-        self.links.pop(name, None)
+        for table in (self.links, self.guns, self.gun, self.gun_keys):
+            table.pop(name, None)
         if self.active == name:
             self.use(self.names()[0])
+        self.bump()
+        return True
+
+    # --- guns (in the profile in use)
+    def gun_names(self):
+        return list(self.guns.get(self.active, {FIRST_GUN: None}).keys())
+
+    def current_gun(self):
+        return self.gun.get(self.active, FIRST_GUN)
+
+    @_locked
+    def use_gun(self, name):
+        """Switch to gun `name` of the profile in use."""
+        guns = self.guns.get(self.active, {})
+        if name not in guns:
+            return False
+        self._store()
+        self.gun[self.active] = name
+        self.profiles[self.active] = guns[name]
+        self._apply(guns[name])
+        self.bump()
+        return True
+
+    @_locked
+    def next_gun(self, step=1):
+        names = self.gun_names()
+        if len(names) > 1:
+            self.use_gun(names[(names.index(self.current_gun()) + step) % len(names)])
+
+    @_locked
+    def add_gun(self, name):
+        """New gun in the profile in use, a copy of the gun in use."""
+        name = str(name).strip()[:12]
+        guns = self.guns.setdefault(self.active, {})
+        if not name or name in guns or len(guns) >= MAX_GUNS:
+            return False
+        self._store()
+        guns[name] = self._snapshot()
+        self.gun[self.active] = name
+        self.profiles[self.active] = guns[name]
+        self.bump()
+        return True
+
+    @_locked
+    def rename_gun(self, old, new):
+        new = str(new).strip()[:12]
+        guns = self.guns.get(self.active, {})
+        if not new or new in guns or old not in guns:
+            return False
+        self.guns[self.active] = {(new if k == old else k): v for k, v in guns.items()}
+        keys = self.gun_keys.get(self.active, {})
+        if old in keys:
+            keys[new] = keys.pop(old)
+        if self.gun.get(self.active) == old:
+            self.gun[self.active] = new
+        self.bump()
+        return True
+
+    @_locked
+    def delete_gun(self, name):
+        guns = self.guns.get(self.active, {})
+        if name not in guns or len(guns) <= 1:
+            return False
+        del guns[name]
+        self.gun_keys.get(self.active, {}).pop(name, None)
+        if self.current_gun() == name:
+            first = next(iter(guns))
+            self.gun[self.active] = first
+            self.profiles[self.active] = guns[first]
+            self._apply(guns[first])
+        self.bump()
+        return True
+
+    def gun_key_ok(self, vk):
+        """A key can pick a gun unless it can't be a hotkey at all, or it
+        already is a hotkey or the crouch key (it would do two things)."""
+        return (isinstance(vk, int) and not isinstance(vk, bool) and 0x03 <= vk <= 0xFE
+                and vk not in NOT_HOTKEYS and vk not in self.keys.values()
+                and vk != self.crouch_key)
+
+    @_locked
+    def set_gun_key(self, gun, vk):
+        """The key that picks `gun` (your weapon key in the game, say 1),
+        or None for none. A key picks one gun only."""
+        keys = self.gun_keys.setdefault(self.active, {})
+        if gun not in self.guns.get(self.active, {}):
+            return False
+        if vk is None:
+            keys.pop(gun, None)
+        elif not self.gun_key_ok(vk):
+            return False
+        else:
+            for other in [g for g, k in keys.items() if k == vk]:
+                del keys[other]
+            keys[gun] = vk
         self.bump()
         return True
 
@@ -608,22 +926,62 @@ class Settings:
     @_locked
     def set_key(self, action, vk):
         """Give `action` the key `vk`. If another action had that key, the
-        two swap, so no key ever does two things."""
-        if action not in self.keys or not isinstance(vk, int) or vk in NOT_HOTKEYS \
-                or not 0x03 <= vk <= 0xFE:
+        two swap, so no key ever does two things. A gun's key loses it (the
+        hotkey wins); the crouch key can't be a hotkey."""
+        if action not in self.keys or not isinstance(vk, int) or isinstance(vk, bool) \
+                or vk in NOT_HOTKEYS or not 0x03 <= vk <= 0xFE or vk == self.crouch_key:
             return False
         old = self.keys[action]
         for other, key in self.keys.items():
             if key == vk and other != action:
                 self.keys[other] = old
         self.keys[action] = vk
+        for keys in self.gun_keys.values():
+            for gun in [g for g, k in keys.items() if k == vk]:
+                del keys[gun]
         self.bump()
         return True
 
+    # --- crouch and hip fire (every profile)
+    def crouch_key_ok(self, vk):
+        return (isinstance(vk, int) and not isinstance(vk, bool) and 0x03 <= vk <= 0xFE
+                and vk not in NOT_CROUCH_KEYS and vk not in self.keys.values())
+
+    @_locked
+    def set_crouch_key(self, vk):
+        """The key you crouch with in the game. A gun's key loses it."""
+        if not self.crouch_key_ok(vk):
+            return False
+        self.crouch_key = vk
+        for keys in self.gun_keys.values():
+            for gun in [g for g, k in keys.items() if k == vk]:
+                del keys[gun]
+        self.bump()
+        return True
+
+    @_locked
+    def set_crouch(self, mult=None, toggle=None):
+        if mult is not None:
+            self.crouch_mult = round(_clamp(float(mult), MULT_MIN, MULT_MAX), 2)
+        if toggle is not None:
+            self.crouch_toggle = bool(toggle)
+        self.bump()
+
+    @_locked
+    def set_hip(self, on=None, mult=None):
+        if on is not None:
+            self.hip = bool(on)
+        if mult is not None:
+            self.hip_mult = round(_clamp(float(mult), MULT_MIN, MULT_MAX), 2)
+        self.bump()
+
     # --- multipliers for every profile
-    def mult(self):
-        """Sensitivity x the scope in use: what every pull is scaled by."""
-        return self.sens * self.scope_mult[self.scope]
+    def mult(self, ads=True, crouch=False):
+        """What every pull is scaled by: sensitivity x the scope in use
+        (aiming down sights) or the hip fire multiplier, x the crouch
+        multiplier while crouched."""
+        aim = self.scope_mult[self.scope] if ads else self.hip_mult
+        return self.sens * aim * (self.crouch_mult if crouch else 1.0)
 
     @_locked
     def set_sens(self, v):
@@ -663,16 +1021,19 @@ class Settings:
                         or not 0x03 <= vk <= 0xFE):
                     return dict(DEFAULT_KEYS)
                 keys[action] = vk
-        # A hotkey the file doesn't have yet (added in a newer version) gets
-        # a free key, so the saved ones are kept.
-        for action in NEWER_ACTIONS:
-            if action not in data:
-                taken = {vk for a, vk in keys.items() if a != action}
-                if keys[action] in taken:
-                    free = [vk for vk in SPARE_KEYS if vk not in taken]
-                    if not free:
-                        return dict(DEFAULT_KEYS)
-                    keys[action] = free[0]
+        # Hotkeys the file doesn't have yet (added in a newer version) get
+        # their default key if it is free, else a free spare, so the saved
+        # ones are kept. Older newer ones pick first.
+        missing = [a for a in NEWER_ACTIONS if a not in data]
+        fixed = {a: vk for a, vk in keys.items() if a not in missing}
+        for action in missing:
+            taken = set(fixed.values())
+            if keys[action] in taken:
+                free = [vk for vk in SPARE_KEYS if vk not in taken]
+                if not free:
+                    return dict(DEFAULT_KEYS)
+                keys[action] = free[0]
+            fixed[action] = keys[action]
         if len(set(keys.values())) != len(keys):
             return dict(DEFAULT_KEYS)
         return keys
@@ -739,6 +1100,28 @@ class Settings:
                                             round(_clamp(vals["late_pct"], 0.0, 200.0)))
         return Settings._in_range(vals)
 
+    @staticmethod
+    def _clean_guns(data, vals):
+        """A profile's guns from settings.json: ({name: values}, gun in use,
+        {name: key, not checked yet}). The profile's own values are the gun
+        in use's (older versions and hand edits change those). A file from
+        before guns gives one gun. Raises like _clean on junk values."""
+        raw = data.get("guns")
+        guns = {}
+        if isinstance(raw, dict):
+            for g, gv in raw.items():
+                g = str(g).strip()[:12]
+                if g and g not in guns and len(guns) < MAX_GUNS:
+                    guns[g] = Settings._clean(gv)
+        use = data.get("gun")
+        use = str(use).strip()[:12] if isinstance(use, str) else ""
+        if use not in guns:
+            use = next(iter(guns), FIRST_GUN)
+        guns[use] = vals
+        keys = data.get("gun_keys")
+        keys = {str(g).strip()[:12]: vk for g, vk in keys.items()} if isinstance(keys, dict) else {}
+        return guns, use, keys
+
     @_locked
     def load(self):
         """Read settings.json. If it can't be read (say, a typo from editing
@@ -757,14 +1140,19 @@ class Settings:
             self._keep_bad_file()
             return
         try:
+            guns = {}
             if "profiles" in data:
                 profiles = {}
                 for k, v in data["profiles"].items():
-                    profiles.setdefault(str(k).strip()[:16] or "Default", self._clean(v))
+                    name = str(k).strip()[:16] or "Default"
+                    if name not in profiles:  # two names cut to the same 16 letters: first wins
+                        profiles[name] = self._clean(v)
+                        guns[name] = self._clean_guns(v, profiles[name])
                 on_top = _flag(data.get("on_top", False), False)
                 hud = _flag(data.get("hud", True), True)
             else:  # settings.json from the first version: one flat set of values
                 profiles = {"Default": self._clean(data)}
+                guns["Default"] = self._clean_guns({}, profiles["Default"])
                 on_top, hud = self.on_top, self.hud
         except (TypeError, ValueError, AttributeError):
             self._keep_bad_file()
@@ -773,9 +1161,26 @@ class Settings:
         active = str(active).strip()[:16] if isinstance(active, str) else None
         if profiles:
             self.profiles = dict(list(profiles.items())[:MAX_PROFILES])
+            self.guns = {n: guns[n][0] for n in self.profiles}
+            self.gun = {n: guns[n][1] for n in self.profiles}
+            self.gun_keys = {n: guns[n][2] for n in self.profiles}
         self.on_top, self.hud = on_top, hud
         self.tray = _flag(data.get("tray", True), True)
         self.keys = self._clean_keys(data.get("keys"))
+        crouch_key = data.get("crouch_key", VK_CONTROL)
+        self.crouch_key = crouch_key if self.crouch_key_ok(crouch_key) else VK_CONTROL
+        self.crouch_toggle = _flag(data.get("crouch_toggle", False), False)
+        self.crouch_mult = self._clean_mult(data.get("crouch_mult", 1.0))
+        self.hip = _flag(data.get("hip", False), False)
+        self.hip_mult = self._clean_mult(data.get("hip_mult", 1.0))
+        # Gun keys last: one that is now a hotkey or the crouch key, or
+        # picks two guns, is dropped.
+        for name, keys in self.gun_keys.items():
+            kept = {}
+            for g, vk in keys.items():
+                if g in self.guns[name] and self.gun_key_ok(vk) and vk not in kept.values():
+                    kept[g] = vk
+            self.gun_keys[name] = kept
         self.sens = self._clean_mult(data.get("sens", 1.0))
         scopes = data.get("scopes")
         scopes = scopes if isinstance(scopes, dict) else {}
@@ -806,11 +1211,21 @@ class Settings:
     def save(self):
         with self.lock:  # take a consistent copy, write it without the lock
             self.dirty = False
+            # Each profile: the values of its gun in use (what older versions
+            # read), then every gun's.
+            profiles = {name: dict(vals, gun=self.gun.get(name, FIRST_GUN),
+                                   guns=self.guns.get(name, {FIRST_GUN: vals}),
+                                   gun_keys=self.gun_keys.get(name, {}))
+                        for name, vals in self.profiles.items()}
             text = json.dumps({"active": self.active, "on_top": self.on_top, "hud": self.hud,
                                "tray": self.tray, "sens": self.sens,
                                "scope": SCOPES[self.scope],
                                "scopes": dict(zip(SCOPES, self.scope_mult)),
-                               "profiles": self.profiles, "links": self.links,
+                               "crouch_key": self.crouch_key,
+                               "crouch_toggle": self.crouch_toggle,
+                               "crouch_mult": self.crouch_mult,
+                               "hip": self.hip, "hip_mult": self.hip_mult,
+                               "profiles": profiles, "links": self.links,
                                "keys": self.keys}, indent=2)
         tmp = SETTINGS_PATH + ".tmp"
         try:
@@ -826,6 +1241,8 @@ class Settings:
 class MacroWorker(threading.Thread):
     """The macro, running beside the window and reading `Settings`."""
 
+    raw_factory = rawmouse.RawMouse  # reads the real mouse while recording
+
     def __init__(self, settings):
         super().__init__(daemon=True)
         self.s = settings
@@ -834,10 +1251,22 @@ class MacroWorker(threading.Thread):
         arm = settings.keys["arm"]
         self.caps = m.is_toggled(arm) if arm in LOCK_KEYS else False
         self.pulling = False
+        self.ads = True        # aiming (right button held) or hip fire
+        self.crouched = False
         self.spray_ms = -1.0   # how far into a spray the pull is (-1: not pulling)
         self.error = ""
         self.last_exe = None   # program in front at the last auto-switch check
         self.next_exe_check = 0.0
+        self.held_before = False  # the buttons that start a pull, at the last pass
+        self.skip_press = False   # ignore this press until it is let go
+        # Recording a pattern: None, "armed" (waiting for you to fire) or
+        # "recording". The window asks for it with `record_request`.
+        self.record = None
+        self.record_request = False
+        self.record_note = (0, "")  # the last recording message, for the window
+        self.raw = None
+        self.rec_t0 = 0.0
+        self.rec_mult = 1.0
 
     def _auto_switch(self, now):
         """Twice a second: if you switched to a game linked to a profile, use
@@ -881,6 +1310,11 @@ class MacroWorker(threading.Thread):
         elif action == "scope":
             s.next_scope(-1 if m.is_pressed(VK_SHIFT) else 1)
             s.say(f"Scope {SCOPES[s.scope]}  \u00b7  x{s.scope_mult[s.scope]:.2f}")
+        elif action == "next_gun":
+            s.next_gun(-1 if m.is_pressed(VK_SHIFT) else 1)
+            s.say(f"Gun: {s.current_gun()}")
+        elif action == "record":
+            self._toggle_record()
         elif action in ("slower", "faster"):
             s.set(step_ms=s.step_ms + (MS_STEP if action == "slower" else -MS_STEP))
             s.say(f"Interval  {s.step_ms:.0f} ms")
@@ -888,13 +1322,84 @@ class MacroWorker(threading.Thread):
     def _capture(self, held):
         """While the window is waiting for a new key: report the first key
         that goes down (keys already held when it started don't count)."""
-        for vk in CAPTURE_KEYS:
+        for vk in self._capture_keys():
             now = m.is_pressed(vk)
             if now and not held.get(vk, True):
                 self.s.captured = vk
                 held[vk] = now
                 return
             held[vk] = now
+
+    def _capture_keys(self):
+        return CROUCH_CAPTURE_KEYS if self.s.capturing == "crouch" else CAPTURE_KEYS
+
+    # --- recording a pattern
+    def _record_said(self, text, short=None):
+        """`text` on the HUD, `short` (or text) under the pattern graph."""
+        self.s.say(text)
+        self.record_note = (self.record_note[0] + 1, short or text)
+
+    def _toggle_record(self):
+        """Arm recording, or cancel it."""
+        if self.record is not None:
+            self._stop_recording()
+            self._record_said("Recording cancelled")
+            return
+        raw = self.raw_factory()
+        if not raw.start():
+            self._record_said(f"Can't record: {raw.error}")
+            return
+        self.raw = raw
+        self.record = "armed"
+        self.skip_press = self.held_before  # wait for a new press
+        how = "left click" if self.s.hip else "right + left click"
+        self._record_said(f"Record: spray once ({how}), pulling against the recoil by hand",
+                          "Spray once, pulling against the recoil by hand")
+
+    def _stop_recording(self):
+        raw, self.raw = self.raw, None
+        self.record = None
+        self.spray_ms = -1.0
+        if raw is not None:
+            raw.stop()
+
+    def _record_pass(self, t, pressed):
+        """While recording is on: the next press records how you move the
+        mouse until you let go (5 s at most). Nothing is pulled meanwhile."""
+        s = self.s
+        if self.record == "armed":
+            if pressed:
+                self.record = "recording"
+                self.rec_t0 = t
+                self.rec_mult = s.mult(self.ads, self.crouched)
+                self.spray_ms = 0.0
+                self._record_said("Recording\u2026", "Recording\u2026 let go to finish")
+            return
+        ms = (t - self.rec_t0) * 1000.0
+        if pressed and ms < PATTERN_T_MAX:
+            self.spray_ms = ms
+            return
+        if pressed:  # the longest a pattern goes; this press doesn't pull either
+            self.skip_press = True
+        self.spray_ms = -1.0
+        samples = [(dt * 1000.0, dx, dy) for dt, dx, dy in self.raw.since(self.rec_t0, t)]
+        made = pattern_from_recording(samples, ms, s.step_ms, self.rec_mult)
+        if made is None:
+            self.record = "armed"
+            self._record_said("Too short, or the mouse didn't move: spray again",
+                              "Too short or no movement: spray again")
+            return
+        vals, info = made
+        self._stop_recording()
+        s.set(**vals)
+        n = info["points"]
+        text = (f"Recorded {info['ms'] / 1000:.1f} s: {info['down']} px down, "
+                f"{abs(info['right'])} px {'right' if info['right'] >= 0 else 'left'}. "
+                f"Pattern {n[0]}+{n[1]} points, within {info['error_px']:.0f} px of yours")
+        if info["too_fast"]:
+            text += " (faster than the pull goes: it falls short)"
+        self._record_said(text, f"Recorded {info['ms'] / 1000:.1f} s, path within "
+                                f"{info['error_px']:.0f} px of yours")
 
     def run(self):
         m.raise_thread_priority()
@@ -909,6 +1414,7 @@ class MacroWorker(threading.Thread):
                     time.sleep(0.5)
         finally:
             m.winmm.timeEndPeriod(1)
+            self._stop_recording()
 
     def _loop(self):
         """Main loop.
@@ -937,21 +1443,33 @@ class MacroWorker(threading.Thread):
             if t >= next_keys:
                 next_keys = t + KEY_POLL_S
                 held = self._poll_keys(down, held)
-            active = (
-                self.s.enabled
-                and self.caps
-                and m.is_pressed(m.VK_RBUTTON)
-                and m.is_pressed(m.VK_LBUTTON)
-            )
+            # Right + left click pulls; with hip fire on, left click alone.
+            # A press that starts with this window in front is a click on
+            # the window, not firing.
+            s = self.s
+            left = m.is_pressed(m.VK_LBUTTON)
+            self.ads = left and m.is_pressed(m.VK_RBUTTON)
+            trigger = self.ads or (left and s.hip)
+            if not trigger:
+                self.skip_press = False
+            elif not self.held_before:
+                self.skip_press = self.skip_press or m.foreground_is_own()
+            self.held_before = trigger
+            fire = trigger and not self.skip_press
+            if self.record is not None:
+                self._record_pass(t, fire)
+                fire = False
+            active = s.enabled and self.caps and fire
             self.pulling = active
 
             if not active:
                 acc_x = acc_y = 0.0
                 last = None
                 pull_ms = 0.0
-                self.spray_ms = -1.0
+                if self.record != "recording":
+                    self.spray_ms = -1.0
                 jitter_ms = 0.0
-                time.sleep(ARMED_POLL_S if self.caps else STANDBY_POLL_S)
+                time.sleep(ARMED_POLL_S if self.caps or self.record else STANDBY_POLL_S)
                 continue
 
             if last is None:  # just started pulling
@@ -960,9 +1478,8 @@ class MacroWorker(threading.Thread):
             dt_ms = min((t - last) * 1000.0, 50.0)  # ignore stalls (sleep, lag)
             last = t
 
-            s = self.s
             step = s.step_ms
-            spray = s.spray()
+            spray = s.spray(self.ads, self.crouched)
             pull_ms += dt_ms
             self.spray_ms = pull_ms
             # Exactly how far the pull went since the last pass, even if
@@ -1005,7 +1522,7 @@ class MacroWorker(threading.Thread):
         if capturing:
             if held is None:
                 held = {}
-                for vk in CAPTURE_KEYS:
+                for vk in self._capture_keys():
                     held[vk] = m.is_pressed(vk)
             else:
                 self._capture(held)
@@ -1018,6 +1535,27 @@ class MacroWorker(threading.Thread):
             if now and not down.get(vk, True) and self.s.capturing is None:
                 self._hotkey(action)
             down[vk] = now
+        if self.record_request:  # the window's Record button
+            self.record_request = False
+            self._toggle_record()
+
+        s = self.s
+        # Weapon keys: while armed, your key for a gun in the game (say 1)
+        # picks it here too.
+        for gun, vk in list(s.gun_keys.get(s.active, {}).items()):
+            now = m.is_pressed(vk)
+            if now and not down.get(vk, True) and self.caps and s.capturing is None:
+                if gun != s.current_gun() and s.use_gun(gun):
+                    s.say(f"Gun: {gun}")
+            down[vk] = now
+        # Crouch: held, or (toggle) flipped by each tap while armed.
+        vk = s.crouch_key
+        now = m.is_pressed(vk)
+        if not s.crouch_toggle:
+            self.crouched = now
+        elif now and not down.get(vk, True) and self.caps and s.capturing is None:
+            self.crouched = not self.crouched
+        down[vk] = now
 
         self._auto_switch(time.perf_counter())
 
@@ -1233,6 +1771,8 @@ class Hud:
 
 
 # Presets in the pattern graph's right-click menu: (label, points).
+PATTERN_HINT = "Drag \u00b7 double-click adds \u00b7 right-click for more"
+
 CURVE_PRESETS = (
     ("Flat: 100% the whole spray", ()),
     ("Hard first kick, then settle to 65%", ((0.0, 100.0), (250.0, 100.0), (450.0, 65.0))),
@@ -1528,7 +2068,7 @@ class App:
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self.close)
 
-        H = 960
+        H = 1000
         c = self.c = tk.Canvas(root, width=W, height=H, bg=BG, highlightthickness=0, bd=0)
         c.pack()
         x1, x2 = PAD, W - PAD
@@ -1573,14 +2113,18 @@ class App:
         self.settings_win = None
         self.keys_shown = None
 
-        # ---- profiles card
-        py1, py2 = 224, 304
+        # ---- profiles card: a chip per profile, and under it a chip per
+        # gun of the profile in use
+        py1, py2 = 224, 344
         card(c, x1, py1, x2, py2)
         c.create_text(x1 + 20, py1 + 16, text="Profiles", anchor="nw", fill=TEXT,
                       font=(FONT, 12, "bold"))
         self.hint_profiles = c.create_text(x2 - 20, py1 + 19, text="", anchor="ne",
                                            fill=MUTED, font=(FONT, 8))
         self.chip_area = (x1 + 18, py1 + 44, x2 - 18)
+        c.create_text(x1 + 20, py1 + 94, text="GUN", anchor="w", fill=MUTED,
+                      font=(FONT, 8, "bold"))
+        self.gun_area = (x1 + 56, py1 + 82, x2 - 18)
 
         # ---- pull settings card
         sy1 = py2 + 16
@@ -1629,8 +2173,18 @@ class App:
         round_rect(c, *self.preview_box, 10, fill="#f6f7fb", outline=CARD_EDGE)
         c.create_text(self.preview_box[0] + 8, gy1 + 5, text="Path", anchor="nw", fill=MUTED,
                       font=(FONT, 7, "bold"))
-        c.create_text(x1 + 20, gy2 + 14, anchor="w", fill=MUTED, font=(FONT, 8),
-                      text="Drag points \u00b7 double-click adds one \u00b7 right-click for more")
+        self.pattern_hint = c.create_text(x1 + 20, gy2 + 14, anchor="w", fill=MUTED,
+                                          font=(FONT, 8), text=PATTERN_HINT, width=x2 - x1 - 112)
+        self.hint_until = 0.0
+        # Record: spray once countering the recoil by hand; the pattern is
+        # made from how you moved the mouse.
+        self.rec_bg = round_rect(c, x2 - 20 - 76, gy2 + 3, x2 - 20, gy2 + 25, 11, fill=CARD,
+                                 outline=RED, tags="rec")
+        self.rec_txt = c.create_text(x2 - 20 - 38, gy2 + 14, text="", fill=RED,
+                                     font=(FONT, 8, "bold"), tags="rec")
+        self._clickable("rec", self._on_record)
+        self.rec_shown = "?"  # drawn on the first tick
+        self.seen_record = 0
         spray = [
             ("Start delay", DELAY_MIN, DELAY_MAX, DELAY_STEP, self._on_delay),
             ("Stop after", LIMIT_MIN, LIMIT_MAX, LIMIT_STEP, self._on_limit),
@@ -1714,49 +2268,134 @@ class App:
         c.tag_bind(tag, "<Enter>", lambda e: c.config(cursor="hand2"))
         c.tag_bind(tag, "<Leave>", lambda e: c.config(cursor=""))
 
-    # --- profile chips
+    # --- profile and gun chips
+    def _chips_key(self):
+        s = self.s
+        return (tuple(s.names()), s.active, tuple(sorted(s.links.items())),
+                tuple(s.gun_names()), s.current_gun(),
+                tuple(sorted(s.gun_keys.get(s.active, {}).items())))
+
     def _draw_chips(self):
-        c, s = self.c, self.s
-        c.delete("chip")
+        s = self.s
+        self.c.delete("chip")
         x0, y, xmax = self.chip_area
         names = s.names()
-        show_add = len(names) < MAX_PROFILES
+        self._chip_row("p", [(n, n, n in s.links) for n in names], s.active, x0, y, xmax,
+                       28, 9, len(names) < MAX_PROFILES, self._add_profile,
+                       self.s.use, self._chip_menu)
+        x0, y, xmax = self.gun_area
+        keys = s.gun_keys.get(s.active, {})
+        guns = s.gun_names()
+        # A gun's weapon key is shown after its name ("AK  1").
+        self._chip_row("g", [(g, g, False, key_name(keys[g]) if g in keys else "")
+                             for g in guns], s.current_gun(), x0, y, xmax, 24, 8,
+                       len(guns) < MAX_GUNS, self._add_gun, self.s.use_gun, self._gun_menu)
+
+    def _chip_row(self, row, items, active, x0, y, xmax, h, size, show_add, add, pick, menu):
+        """One row of chips: (name, label, green dot, key) per item; the
+        labels get shorter until the row fits."""
+        c = self.c
+        font = (FONT, size, "bold")
         for limit in (16, 14, 12, 10, 9, 8, 7, 6, 5):
-            items = []
+            placed = []
             x = x0
-            for n in names:
-                label = n if len(n) <= limit else n[:limit - 1] + "\u2026"
-                t = c.create_text(0, 0, text=label, font=(FONT, 9, "bold"), tags="chip")
-                w = c.bbox(t)[2] - c.bbox(t)[0] + 26 + (10 if n in s.links else 0)
+            for item in items:
+                n, label, dot = item[:3]
+                key = item[3] if len(item) > 3 else ""
+                label = label if len(label) <= limit else label[:limit - 1] + "\u2026"
+                text = f"{label}  {key}" if key else label
+                t = c.create_text(0, 0, text=text, font=font, tags="chip")
+                w = c.bbox(t)[2] - c.bbox(t)[0] + h - 2 + (10 if dot else 0)
                 c.delete(t)
-                items.append((n, label, x, w))
+                placed.append((n, text, dot, x, w))
                 x += w + 8
-            if x + (34 if show_add else 0) <= xmax + 8:
+            if x + (h + 6 if show_add else 0) <= xmax + 8:
                 break
-        for i, (n, label, x, w) in enumerate(items):
-            tag = f"chip{i}"
-            on = n == s.active
-            round_rect(c, x, y, x + w, y + 28, 14, fill=ACCENT if on else "#f1f2f8",
+        for i, (n, text, dot, x, w) in enumerate(placed):
+            tag = f"chip{row}{i}"
+            on = n == active
+            round_rect(c, x, y, x + w, y + h, h / 2, fill=ACCENT if on else "#f1f2f8",
                        outline="", tags=("chip", tag))
             tx = x + w / 2
-            if n in s.links:  # green dot = switches by itself when its game is in front
+            if dot:  # green dot = switches by itself when its game is in front
                 tx += 5
-                c.create_oval(x + 11, y + 11, x + 17, y + 17, fill=GREEN, outline="",
-                              tags=("chip", tag))
-            c.create_text(tx, y + 14, text=label, fill="white" if on else TEXT,
-                          font=(FONT, 9, "bold"), tags=("chip", tag))
-            self._clickable(tag, lambda n=n: self.s.use(n))
-            c.tag_bind(tag, "<Button-3>", lambda e, n=n: self._chip_menu(e, n))
+                c.create_oval(x + 11, y + h / 2 - 3, x + 17, y + h / 2 + 3, fill=GREEN,
+                              outline="", tags=("chip", tag))
+            c.create_text(tx, y + h / 2, text=text, fill="white" if on else TEXT, font=font,
+                          tags=("chip", tag))
+            self._clickable(tag, lambda n=n: pick(n))
+            c.tag_bind(tag, "<Button-3>", lambda e, n=n: menu(e, n))
         if show_add:
-            x = items[-1][2] + items[-1][3] + 8 if items else x0
-            round_rect(c, x, y, x + 28, y + 28, 14, fill=CARD, outline=ACCENT,
-                       tags=("chip", "chipadd"))
-            c.create_text(x + 14, y + 13, text="+", fill=ACCENT, font=(FONT, 12, "bold"),
-                          tags=("chip", "chipadd"))
-            self._clickable("chipadd", self._add_profile)
+            tag = f"chipadd{row}"
+            x = placed[-1][3] + placed[-1][4] + 8 if placed else x0
+            round_rect(c, x, y, x + h, y + h, h / 2, fill=CARD, outline=ACCENT,
+                       tags=("chip", tag))
+            c.create_text(x + h / 2, y + h / 2 - 1, text="+", fill=ACCENT,
+                          font=(FONT, size + 3, "bold"), tags=("chip", tag))
+            self._clickable(tag, add)
+
+    def _add_gun(self):
+        name = self._ask("New gun", "Name of the gun (say AK). It starts as a copy of the\n"
+                         "gun in use; then set its pull and pattern:")
+        if name:
+            self.s.add_gun(name)
+
+    def _gun_menu(self, e, gun):
+        s = self.s
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="Rename", command=lambda: self._rename_gun(gun))
+        menu.add_command(label="Delete", command=lambda: s.delete_gun(gun),
+                         state="normal" if len(s.gun_names()) > 1 else "disabled")
+        menu.add_separator()
+        key = s.gun_keys.get(s.active, {}).get(gun)
+        if key is not None:
+            menu.add_command(label=f"Weapon key: {key_name(key)}", state="disabled")
+        menu.add_command(label="Set weapon key\u2026" if key is None else "Change weapon key\u2026",
+                         command=lambda: self._choose_gun_key(gun))
+        if key is not None:
+            menu.add_command(label="No weapon key", command=lambda: s.set_gun_key(gun, None))
+        menu.tk_popup(e.x_root, e.y_root)
+        return menu
+
+    def _rename_gun(self, gun):
+        new = self._ask("Rename gun", "New name:", gun)
+        if new:
+            self.s.rename_gun(gun, new)
+
+    def _choose_gun_key(self, gun):
+        """Wait for the key you pick this gun with in the game (say 1)."""
+        s = self.s
+        s.captured = None
+        s.capturing = f"gun:{gun}"
+        self.c.itemconfig(self.hint_profiles,
+                          text=f"Press your key for {gun} in the game (Esc cancels)")
+
+    # --- recording a pattern
+    def _on_record(self):
+        self.worker.record_request = True
 
     def _ask(self, title, prompt, initial=""):
         return simpledialog.askstring(title, prompt, initialvalue=initial, parent=self.root)
+
+    def _show_record(self):
+        """The Record button, and its messages in place of the graph hint."""
+        c, w = self.c, self.worker
+        state = w.record
+        if state != self.rec_shown:
+            self.rec_shown = state
+            text = {"armed": "\u25cf Fire now", "recording": "\u25cf Recording"}.get(
+                state, "\u25cf Record")
+            c.itemconfig(self.rec_bg, fill=CARD if state is None else RED)
+            c.itemconfig(self.rec_txt, text=text, fill=RED if state is None else "white")
+        n, text = w.record_note
+        if n != self.seen_record:
+            self.seen_record = n
+            c.itemconfig(self.pattern_hint, text=text + "  \u00b7  Ctrl+Z undoes"
+                         if text.startswith("Recorded") else text, fill=TEXT)
+            self.hint_until = time.monotonic() + (12.0 if state is None else 1e9)
+        elif state is None and self.hint_until and time.monotonic() > self.hint_until:
+            self.hint_until = 0.0
+            c.itemconfig(self.pattern_hint, text=PATTERN_HINT, fill=MUTED)
 
     def _add_profile(self):
         name = self._ask("New profile", "Name (for example the game). It starts as a copy\n"
@@ -2045,7 +2684,7 @@ class App:
         c, k = self.c, self.s.keys
         name = {a: key_name(vk) for a, vk in k.items()}
         c.itemconfig(self.hint_profiles,
-                     text=f"{name['next_profile']} / Shift+{name['next_profile']}"
+                     text=f"{name['next_profile']} profile  \u00b7  {name['next_gun']} gun"
                           "  \u00b7  right-click to edit")
         c.itemconfig(self.hint_jitter, text=f"Wiggle  \u00b7  {name['jitter']}")
         c.itemconfig(self.hint_reset, text=f"Defaults  \u00b7  {name['reset']}")
@@ -2058,73 +2697,118 @@ class App:
                    x1 - 7, y2 + 2, x1 - 7, y2 + 2 - r, x1 - 7, y1 - 2 + r, x1 - 7, y1 - 2]
             c.coords(chip, *pts)
 
-    # --- settings window (hotkeys)
+    # --- settings window: hotkeys on the left; aim, crouch, hip fire and
+    # window options on the right
     def _open_settings(self):
         if self.settings_win is not None and self.settings_win.winfo_exists():
             self.settings_win.lift()
             self.settings_win.focus_force()
             return
+        s = self.s
         d = self.settings_win = tk.Toplevel(self.root)
         d.title("Settings")
         d.configure(bg=CARD, padx=18, pady=14)
         d.resizable(False, False)
         d.transient(self.root)
-        if self.s.on_top:
+        if s.on_top:
             d.attributes("-topmost", True)
         d.protocol("WM_DELETE_WINDOW", self._close_settings)
-        d.bind("<Escape>", lambda e: self.s.capturing is None and self._close_settings())
-        tk.Label(d, text="Hotkeys", bg=CARD, fg=TEXT, font=(FONT, 12, "bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w")
-        tk.Label(d, text="Click a key, then press the new one (Esc cancels).\n"
-                         "Mouse buttons 3, 4 and 5 work too. Picking a key that is\n"
-                         "already used swaps the two.",
-                 bg=CARD, fg=MUTED, font=(FONT, 8), justify="left").grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        d.bind("<Escape>", lambda e: s.capturing is None and self._close_settings())
+        left = tk.Frame(d, bg=CARD)
+        left.grid(row=0, column=0, sticky="n")
+        right = tk.Frame(d, bg=CARD)
+        right.grid(row=0, column=1, sticky="n", padx=(32, 0))
+
+        def title(f, row, text, pad=0):
+            tk.Label(f, text=text, bg=CARD, fg=TEXT, font=(FONT, 12, "bold")).grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=(pad, 0))
+
+        def note(f, row, text):
+            tk.Label(f, text=text, bg=CARD, fg=MUTED, font=(FONT, 8), justify="left").grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
+        def label(f, row, text):
+            tk.Label(f, text=text, bg=CARD, fg=TEXT, font=(FONT, 10)).grid(
+                row=row, column=0, sticky="w", pady=2)
+
+        title(left, 0, "Hotkeys")
+        note(left, 1, "Click a key, then press the new one (Esc cancels).\n"
+                      "Mouse buttons 3, 4 and 5 work too. Picking a key that is\n"
+                      "already used swaps the two.")
         self.key_buttons = {}
-        for i, (action, label, _vk) in enumerate(ACTIONS):
-            tk.Label(d, text=label, bg=CARD, fg=TEXT, font=(FONT, 10)).grid(
-                row=i + 2, column=0, sticky="w", pady=2)
-            b = tk.Button(d, width=16, font=(FONT, 9, "bold"), relief="groove",
+        for i, (action, text, _vk) in enumerate(ACTIONS):
+            label(left, i + 2, text)
+            b = tk.Button(left, width=16, font=(FONT, 9, "bold"), relief="groove",
                           command=lambda a=action: self._choose_key(a))
             b.grid(row=i + 2, column=1, sticky="e", padx=(16, 0), pady=2)
             self.key_buttons[action] = b
         self.settings_row = len(ACTIONS) + 2
-        tk.Button(d, text="Reset hotkeys", command=self.s.reset_keys).grid(
+        tk.Button(left, text="Reset hotkeys", command=s.reset_keys).grid(
             row=self.settings_row, column=0, sticky="w", pady=(10, 0))
-        row = self.settings_row + 1
-        tk.Label(d, text="Aim", bg=CARD, fg=TEXT, font=(FONT, 12, "bold")).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(16, 0))
-        tk.Label(d, text="These scale the pull of every profile. Changed your in-game\n"
-                         "sensitivity to half? Set the multiplier to 2. Scopes: the pull\n"
-                         "for each zoom, switched with the scope hotkey.",
-                 bg=CARD, fg=MUTED, font=(FONT, 8), justify="left").grid(
-            row=row + 1, column=0, columnspan=2, sticky="w", pady=(0, 6))
+
         self.mult_boxes = []
-        entries = [("Sensitivity multiplier", lambda: self.s.sens, self.s.set_sens)]
-        for i, name in enumerate(SCOPES):
-            entries.append((f"Scope {name}", lambda i=i: self.s.scope_mult[i],
-                            lambda v, i=i: self.s.set_scope_mult(i, v)))
-        for k, (label, get, put) in enumerate(entries):
-            tk.Label(d, text=label, bg=CARD, fg=TEXT, font=(FONT, 10)).grid(
-                row=row + 2 + k, column=0, sticky="w", pady=2)
+
+        def mult_row(f, row, text, get, put):
+            label(f, row, text)
             var = tk.StringVar(value=f"{get():.2f}")
-            box = tk.Spinbox(d, from_=MULT_MIN, to=MULT_MAX, increment=MULT_STEP, width=8,
+            box = tk.Spinbox(f, from_=MULT_MIN, to=MULT_MAX, increment=MULT_STEP, width=8,
                              textvariable=var, font=(FONT, 10), justify="right",
                              format="%.2f")
-            box.grid(row=row + 2 + k, column=1, sticky="e", padx=(16, 0), pady=2)
+            box.grid(row=row, column=1, sticky="e", padx=(16, 0), pady=2)
             apply = lambda e=None, var=var, get=get, put=put: self._apply_mult(var, get, put)
             box.config(command=apply)
             box.bind("<Return>", apply)
             box.bind("<FocusOut>", apply)
             self.mult_boxes.append((var, get, put))
-        row += 2 + len(entries)
-        tk.Label(d, text="Window", bg=CARD, fg=TEXT, font=(FONT, 12, "bold")).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(16, 4))
-        self.tray_var = tk.BooleanVar(value=self.s.tray)
-        tk.Checkbutton(d, text="Minimize to the system tray (click the tray icon to bring it back)",
+
+        title(right, 0, "Aim")
+        note(right, 1, "These scale the pull of every profile. Changed your in-game\n"
+                       "sensitivity to half? Set the multiplier to 2. Scopes: the pull\n"
+                       "for each zoom, switched with the scope hotkey.")
+        row = 2
+        mult_row(right, row, "Sensitivity multiplier", lambda: s.sens, s.set_sens)
+        for i, name in enumerate(SCOPES):
+            row += 1
+            mult_row(right, row, f"Scope {name}", lambda i=i: s.scope_mult[i],
+                     lambda v, i=i: s.set_scope_mult(i, v))
+
+        row += 1
+        title(right, row, "Crouch and hip fire", 14)
+        note(right, row + 1, "Crouched, the pull is x the crouch multiplier (1.00 = same).\n"
+                             "Hip fire: left click alone pulls too, x its own multiplier\n"
+                             "instead of the scope's. Clicks in this app never pull.")
+        row += 2
+        label(right, row, "Crouch key")
+        self.crouch_button = tk.Button(right, width=12, font=(FONT, 9, "bold"),
+                                       relief="groove", command=lambda: self._choose_key("crouch"))
+        self.crouch_button.grid(row=row, column=1, sticky="e", padx=(16, 0), pady=2)
+        row += 1
+        self.crouch_toggle_var = tk.BooleanVar(value=s.crouch_toggle)
+        tk.Checkbutton(right, text="Tap to crouch (the key toggles it)",
+                       variable=self.crouch_toggle_var, bg=CARD, activebackground=CARD,
+                       font=(FONT, 9),
+                       command=lambda: s.set_crouch(toggle=self.crouch_toggle_var.get())).grid(
+            row=row, column=0, columnspan=2, sticky="w")
+        row += 1
+        mult_row(right, row, "Crouch multiplier", lambda: s.crouch_mult,
+                 lambda v: s.set_crouch(mult=v))
+        row += 1
+        self.hip_var = tk.BooleanVar(value=s.hip)
+        tk.Checkbutton(right, text="Hip fire: pull on left click alone", variable=self.hip_var,
+                       bg=CARD, activebackground=CARD, font=(FONT, 9),
+                       command=lambda: s.set_hip(on=self.hip_var.get())).grid(
+            row=row, column=0, columnspan=2, sticky="w")
+        row += 1
+        mult_row(right, row, "Hip fire multiplier", lambda: s.hip_mult,
+                 lambda v: s.set_hip(mult=v))
+
+        row += 1
+        title(right, row, "Window", 14)
+        self.tray_var = tk.BooleanVar(value=s.tray)
+        tk.Checkbutton(right, text="Minimize to the system tray (click the tray icon to bring it back)",
                        variable=self.tray_var, command=self._on_tray_option, bg=CARD,
-                       activebackground=CARD, font=(FONT, 9)).grid(
-            row=row + 1, column=0, columnspan=2, sticky="w")
+                       activebackground=CARD, font=(FONT, 9), wraplength=300,
+                       justify="left").grid(row=row + 1, column=0, columnspan=2, sticky="w")
         self._refresh_settings()
 
     def _apply_mult(self, var, get, put):
@@ -2228,6 +2912,10 @@ class App:
                 b.config(text="Press a key\u2026", fg=ACCENT)
             else:
                 b.config(text=key_name(self.s.keys[action]), fg=TEXT)
+        if self.s.capturing == "crouch":
+            self.crouch_button.config(text="Press a key\u2026", fg=ACCENT)
+        else:
+            self.crouch_button.config(text=key_name(self.s.crouch_key), fg=TEXT)
 
     # --- settings -> UI (also picks up hotkey changes)
     def _tick(self):
@@ -2246,11 +2934,12 @@ class App:
             self._draw_preview()
             self.jitter.set(s.jitter)
             self.enable.set(s.enabled)
-            key = (tuple(s.names()), s.active, tuple(sorted(s.links.items())))
+            key = self._chips_key()
             if key != self.chip_key:
                 self.chip_key = key
                 self._draw_chips()
             c.itemconfig(self.hero_label, text=f"STATUS  \u00b7  {s.active.upper()}  \u00b7  "
+                                               f"{s.current_gun().upper()}  \u00b7  "
                                                f"SCOPE {SCOPES[s.scope]}")
             c.itemconfig(self.pin_bg, fill=ACCENT if s.on_top else TRACK)
             c.itemconfig(self.pin_txt, fill="white" if s.on_top else MUTED)
@@ -2263,6 +2952,7 @@ class App:
             self.last_change = time.monotonic()
 
         self._show_playhead()
+        self._show_record()
 
         # Save (and take an undo checkpoint) shortly after the last change,
         # not on every slider pixel.
@@ -2274,8 +2964,14 @@ class App:
             vk, action = s.captured, s.capturing
             s.captured = s.capturing = None
             if vk != VK_ESCAPE and action:
-                s.set_key(action, vk)
+                if action.startswith("gun:"):
+                    s.set_gun_key(action[4:], vk)
+                elif action == "crouch":
+                    s.set_crouch_key(vk)
+                else:
+                    s.set_key(action, vk)
             self._refresh_settings()
+            self._draw_key_hints()
 
         n, text = s.notice
         if n != self.seen_notice:
@@ -2283,12 +2979,19 @@ class App:
             if s.hud:
                 self.hud.show(text)
 
-        if not s.enabled:
+        how = "left click (hip fire on)" if s.hip else "right + left click"
+        crouch = "  \u00b7  crouched" if w.crouched and s.crouch_mult != 1.0 else ""
+        if w.record == "recording":
+            state = ("Recording", "REC", RED, "Pull against the recoil, let go to finish")
+        elif w.record:
+            state = ("Record", "REC", RED, f"Spray once ({how}) to record")
+        elif not s.enabled:
             state = ("Off", "OFF", MUTED, "Macro is switched off")
         elif w.pulling:
-            state = ("Pulling", "PULLING", GREEN, "Holding both buttons")
+            aim = "Aiming" if w.ads else "Hip fire"
+            state = ("Pulling", "PULLING", GREEN, aim + crouch)
         elif w.caps:
-            state = ("Armed", "ARMED", AMBER, "Hold right + left click to pull")
+            state = ("Armed", "ARMED", AMBER, f"Hold {how} to pull" + crouch)
         else:
             arm = s.keys["arm"]
             how = "Turn {} on to arm" if arm in LOCK_KEYS else "Press {} to arm"

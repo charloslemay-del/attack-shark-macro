@@ -50,6 +50,7 @@ class FakeInput:
         self.clock = None
         self.blocked = False
         self.front = ""  # exe of the window in front
+        self.own = False  # the macro's own window is in front
 
     def is_pressed(self, vk):
         return vk in self.held
@@ -62,6 +63,9 @@ class FakeInput:
 
     def foreground_exe(self):
         return self.front
+
+    def foreground_is_own(self):
+        return self.own
 
     def move_rel(self, dx, dy):
         if self.blocked:
@@ -83,9 +87,11 @@ class FakeInput:
 def patch(testcase, settings, seconds, overhead=0.0):
     """Wire a MacroWorker to fakes. Returns (worker, clock, inputs)."""
     inp = FakeInput()
-    saved = (ui.time, m.is_pressed, m.is_capslock_on, m.move_rel, m.foreground_exe, m.is_toggled)
+    saved = (ui.time, m.is_pressed, m.is_capslock_on, m.move_rel, m.foreground_exe, m.is_toggled,
+             m.foreground_is_own)
     m.is_pressed, m.is_capslock_on, m.move_rel = inp.is_pressed, inp.is_capslock_on, inp.move_rel
     m.foreground_exe, m.is_toggled = inp.foreground_exe, inp.is_toggled
+    m.foreground_is_own = inp.foreground_is_own
     worker = ui.MacroWorker(settings)
     clock = FakeTime(worker, seconds, overhead)
     inp.clock = clock
@@ -93,7 +99,7 @@ def patch(testcase, settings, seconds, overhead=0.0):
 
     def restore():
         (ui.time, m.is_pressed, m.is_capslock_on, m.move_rel, m.foreground_exe,
-         m.is_toggled) = saved
+         m.is_toggled, m.foreground_is_own) = saved
 
     testcase.addCleanup(restore)
     return worker, clock, inp

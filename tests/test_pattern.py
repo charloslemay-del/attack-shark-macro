@@ -401,6 +401,9 @@ class PatternGraphTest(unittest.TestCase):
                        "profiles": {"Default": {"pull_y": 11.5, "step_ms": 50}}}, f)
         self._start = ui.MacroWorker.start
         ui.MacroWorker.start = lambda self: None  # never read keys or move the mouse
+        # On Windows a posted menu waits for a click: build menus, don't show them.
+        self._popup = tk.Menu.tk_popup
+        tk.Menu.tk_popup = lambda self, *a, **k: None
         self.root = tk.Tk()
         # Shown (so real mouse events reach the canvas) but off screen,
         # see-through and without a taskbar button.
@@ -423,6 +426,7 @@ class PatternGraphTest(unittest.TestCase):
 
     def tearDown(self):
         ui.MacroWorker.start = self._start
+        tk.Menu.tk_popup = self._popup
         self.app.closed = True
         self.cancel_timers()
         self.root.destroy()
