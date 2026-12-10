@@ -106,9 +106,9 @@ class WhenItPullsTest(unittest.TestCase):
         # 0.5 px per step: a short pull leaves a fraction; it must not carry over.
         worker, clock, inp = patch(self, settings(pull_y=0.5, step_ms=100), 3.0)
         inp.hold_buttons()
-        clock.at(0.19, inp.release_buttons)    # 0.95 px built up, nothing moved
+        clock.at(0.09, inp.release_buttons)    # 0.45 px built up, nothing moved
         clock.at(1.0, inp.hold_buttons)
-        clock.at(1.15, inp.release_buttons)    # 0.75 px: would be 1 px if carried
+        clock.at(1.07, inp.release_buttons)    # 0.35 px: 0.8 (1 px) if carried
         worker._loop()
         self.assertEqual(inp.moves, [])
 

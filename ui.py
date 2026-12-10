@@ -62,15 +62,18 @@ def pull_tick(acc_x, acc_y, pull_x, pull_y, step_ms, dt_ms):
     """One pass of the pull loop: how far to move now.
 
     Adds (pull per step) x (time passed / step interval) to the leftover
-    fractions, moves the whole pixels (never more than the 3 px safety cap
-    per move), and keeps the rest for next time, but never a backlog big
-    enough to cause a jerk. Returns (dx, dy, acc_x, acc_y).
+    fractions and moves the nearest whole number of pixels (never more
+    than the 3 px safety cap per move). Rounding to the nearest pixel,
+    instead of cutting the fraction off, keeps the cursor within half a
+    pixel of the ideal path instead of up to a whole pixel behind it.
+    The rest is kept for next time, but never a backlog big enough to
+    cause a jerk. Returns (dx, dy, acc_x, acc_y).
     The macro and the preview both use this, so the preview is exact.
     """
     acc_x += pull_x * dt_ms / step_ms
     acc_y += pull_y * dt_ms / step_ms
-    sx = int(_clamp(acc_x, -m.MAX_STEP, m.MAX_STEP))
-    sy = int(_clamp(acc_y, -m.MAX_STEP, m.MAX_STEP))
+    sx = int(_clamp(math.floor(acc_x + 0.5), -m.MAX_STEP, m.MAX_STEP))
+    sy = int(_clamp(math.floor(acc_y + 0.5), -m.MAX_STEP, m.MAX_STEP))
     limit = 2 * m.MAX_STEP
     return sx, sy, _clamp(acc_x - sx, -limit, limit), _clamp(acc_y - sy, -limit, limit)
 

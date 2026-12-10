@@ -32,12 +32,22 @@ class PullPathTest(unittest.TestCase):
         self.assertEqual(set(ui.pull_path(0, 0, 100)), {(0, 0)})
 
     def test_slow_pull_moves_in_whole_pixels(self):
-        # 0.5 px per 100 ms: one pixel every 200 ms, nothing in between.
+        # 0.5 px per 100 ms: one pixel every 200 ms, each one when the ideal
+        # path is half way to it (100 ms, 300 ms, ...), nothing in between.
         pts = ui.pull_path(0, 0.5, 100)
         ys = [y for _, y in pts]
-        self.assertEqual(ys[199], 0)
-        self.assertEqual(ys[201], 1)
+        self.assertEqual(ys[99], 0)
+        self.assertEqual(ys[101], 1)
+        self.assertEqual(ys[299], 1)
+        self.assertEqual(ys[301], 2)
         self.assertEqual(ys[-1], 5)
+
+    def test_never_more_than_half_a_pixel_off_the_ideal_path(self):
+        for px, py, ms in ((0, 11.5, 50), (-1.25, 0.5, 100), (3.75, 7, 30), (0, 2, 10)):
+            pts = ui.pull_path(px, py, ms)
+            for t, (x, y) in enumerate(pts):
+                self.assertLessEqual(abs(x - px * t / ms), 0.5 + 1e-9, (px, py, ms, t))
+                self.assertLessEqual(abs(y - py * t / ms), 0.5 + 1e-9, (px, py, ms, t))
 
     def test_matches_the_real_loop(self):
         # Same settings through MacroWorker._loop with a fake 1 ms clock:
@@ -57,11 +67,13 @@ class PullPathTest(unittest.TestCase):
 
 
 class PullTickTest(unittest.TestCase):
-    def test_carries_fractions(self):
+    def test_rounds_to_the_nearest_pixel_and_carries_the_rest(self):
         dx, dy, ax, ay = ui.pull_tick(0.0, 0.0, 0.3, 0.6, 1.0, 1.0)
-        self.assertEqual((dx, dy), (0, 0))
+        self.assertEqual((dx, dy), (0, 1))      # 0.6 rounds up, 0.3 down
+        self.assertAlmostEqual(ay, -0.4)        # now 0.4 px ahead of the path
         dx, dy, ax, ay = ui.pull_tick(ax, ay, 0.3, 0.6, 1.0, 1.0)
-        self.assertEqual((dx, dy), (0, 1))
+        self.assertEqual((dx, dy), (1, 0))      # x reaches 0.6, y only 0.2
+        self.assertAlmostEqual(ax, -0.4)
         self.assertAlmostEqual(ay, 0.2)
 
     def test_backlog_is_limited(self):
