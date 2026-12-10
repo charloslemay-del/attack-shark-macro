@@ -519,12 +519,42 @@ class PatternGraphTest(unittest.TestCase):
         self.assertEqual(s.drift, ui.DRIFT_PRESETS[1][1])
         menu = self.app._pattern_menu(e, "drift")
         menu.unpost()
-        menu.invoke(menu.index("end"))  # Mirror
+        menu.invoke(menu.index("Mirror: swap left and right"))
         self.assertEqual(s.drift[1], (300.0, -1.5))
+        menu = self.app._pattern_menu(e, "drift")
+        menu.unpost()
+        menu.invoke(menu.index("Sideways 10% weaker"))
+        self.assertEqual(s.drift[1], (300.0, -1.35))
+        menu = self.app._pattern_menu(e, "drift")
+        menu.unpost()
+        menu.invoke(menu.index("Sideways 10% stronger"))
+        self.assertEqual(s.drift[1], (300.0, -1.49))
         menu = self.app._pattern_menu(e, "curve")
         menu.unpost()
         menu.invoke(1)  # Hard first kick, then settle
         self.assertEqual(s.curve, ui.CURVE_PRESETS[1][1])
+
+    def test_recorded_sprays_show_next_to_the_path(self):
+        c, s = self.app.c, self.app.s
+        spray = [(0.0, k * 2.0) for k in range(101)]  # every 10 ms: 200 px down in 1 s
+        s.set_recorded(True, [spray, spray], pull_y=10.0, step_ms=50.0, limit_ms=1000.0)
+        self.tick()
+
+        def gray():
+            return [i for i in c.find_withtag("preview")
+                    if c.type(i) == "line" and c.itemcget(i, "fill") == ui.TRACE]
+        self.assertEqual(len(gray()), 2)
+        texts = [c.itemcget(i, "text") for i in c.find_withtag("preview") if c.type(i) == "text"]
+        self.assertIn("gray: you", texts)
+        s.set_sens(2.0)  # drawn at the multiplier in use, like the pull
+        self.tick()
+        self.assertEqual(len(gray()), 2)
+        s.add_gun("SMG")  # another gun: its own recording (none yet)
+        self.tick()
+        self.assertEqual(gray(), [])
+        s.use_gun(ui.FIRST_GUN)
+        self.tick()
+        self.assertEqual(len(gray()), 2)
 
     def test_type_a_point(self):
         s = self.app.s
@@ -583,9 +613,13 @@ class PatternGraphTest(unittest.TestCase):
         self.tick()
         self.assertIn("230 px/s down", c.itemcget(self.app.rate, "text"))
         s.set(curve=((0, 100), (500, 200)), pull_y=11.5, step_ms=20)  # 1150 px/s at 200%
+        self.tick()  # fine now: a move can cover 8 ms of pull (it was 3 px)
+        self.assertNotEqual(c.itemcget(self.app.rate, "fill"), ui.RED)
+        s.set(curve=((0, 100), (500, 200)), pull_y=20, step_ms=10)
+        s.set_sens(2.0)  # 8000 px/s at 200%
         self.tick()
         self.assertEqual(c.itemcget(self.app.rate, "fill"), ui.RED)
-        self.assertIn("1150", c.itemcget(self.app.rate, "text"))
+        self.assertIn("8000", c.itemcget(self.app.rate, "text"))
 
     def test_stop_before_the_delay_is_flagged(self):
         s = self.app.s

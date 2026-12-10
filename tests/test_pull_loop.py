@@ -66,7 +66,25 @@ class PullSpeedTest(unittest.TestCase):
         clock.at(0.1, lambda: setattr(clock, "now", clock.now + 2.0))
         clock.until += 2.0
         worker._loop()
-        self.assertTrue(all(abs(dy) <= m.MAX_STEP for _, dy in inp.moves))
+        cap = s.spray().cap  # 16 px: what 2000 px/s covers in 8 ms
+        self.assertEqual(cap, 16)
+        self.assertTrue(all(abs(dy) <= cap for _, dy in inp.moves))
+        # Paid back: one move and the 2 x cap backlog, not the 4000 px of 2 s.
+        self.assertLessEqual(inp.total()[1], 2000 + 3 * cap)
+
+    def test_fast_pull_keeps_up_when_windows_wakes_it_late(self):
+        # Before, a move was 3 px at most: 1200 px/s fell short (600 of 1200
+        # px) when every wakeup was 4 ms late.
+        for overhead in (0.0, 0.001, 0.002, 0.004):
+            s = settings(pull_y=12, step_ms=10)
+            worker, clock, inp = patch(self, s, 1.0, overhead)
+            inp.hold_buttons()
+            worker._loop()
+            self.assertAlmostEqual(inp.total()[1], 1200, delta=2, msg=overhead)
+
+    def test_slow_pull_still_moves_a_pixel_or_so_at_a_time(self):
+        _, _, inp = self.run_for(settings(pull_y=11.5, step_ms=50), 1.0, 0.004)
+        self.assertLessEqual(max(abs(dy) for _, dy in inp.moves), m.MAX_STEP)
 
 
 class WhenItPullsTest(unittest.TestCase):

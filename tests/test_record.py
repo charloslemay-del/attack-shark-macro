@@ -115,6 +115,20 @@ class FromRecordingTest(unittest.TestCase):
         self.assertAlmostEqual(path[-1][1], 242.5, delta=1.5)  # where you ended
         self.assertLessEqual(worst_miss(vals, need, 1200), 20.0)  # your hand: 30
         self.assertIn(info["down"], (242, 243))
+        self.assertGreater(info["cleaned_px"], 7)  # reported: overshoot taken out
+        self.assertLessEqual(info["error_px"], 4)    # ... and the rest followed closely
+
+    def test_fast_sideways_gets_a_shorter_interval(self):
+        # 0.3 px/ms sideways is 15 px per 50 ms step, past the 10 the
+        # Sideways pattern goes to: the interval gets shorter instead of
+        # the pattern being cut off.
+        def speed(t):
+            return (0.3 if t < 500 else -0.1), 0.1
+        vals, info = ui.pattern_from_recording(hand(speed, 1000), 1000, 50)
+        self.assertLess(vals["step_ms"], 50)
+        self.assertLessEqual(max(abs(v) for _t, v in vals["drift"]), ui.DRIFT_MAX)
+        self.assertFalse(info["too_fast"])
+        self.assertLessEqual(worst_miss(vals, speed, 1000), 6.0)  # the sharp turn, rounded
 
     def test_stops_where_you_stopped(self):
         # Past the end of the recording nothing is known: holding the last
@@ -364,6 +378,15 @@ class RecordLoopTest(unittest.TestCase):
         self.assertTrue(s.notice[1].startswith("Recorded 3 sprays, 1.0 s"), s.notice[1])
         self.assertAlmostEqual(inp.total()[1], 200, delta=3)
         self.assertEqual(inp.total()[0], 0)
+
+    def test_the_sprays_are_kept_for_the_preview(self):
+        s, worker, clock, inp = self.start(seconds=2.0)
+        worker.record_request = True
+        self.spray(clock, inp, 0.3, 1000, lambda t: (0.0, 0.2))
+        worker._loop()
+        paths = s.recorded_paths()
+        self.assertEqual(len(paths), 1)
+        self.assertAlmostEqual(paths[0][-1][1], 200, delta=1)
 
     def test_one_undo_step_for_all_the_sprays(self):
         s, worker, clock, inp = self.start(seconds=4.0)

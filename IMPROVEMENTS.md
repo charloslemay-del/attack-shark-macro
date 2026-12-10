@@ -356,11 +356,59 @@ Owner's answers: almost every recording, early and late in the spray,
   two look the same when the copies come half a report late).
 - Tests: 300 (13 more).
 
+## Fast pulls fall short, recording upgraded (owner: screenshot of "Peaks at 1214 px/s: over ~1000 falls short")
+- **Found:** a recorded pattern (18.81 every 31 ms, 200% at the start)
+  peaked at 1214 px/s. A move was 3 px at most and the backlog 6 px, so
+  whenever Windows woke the pull thread more than ~2.5 ms after the last
+  move, pixels were dropped for good. Fake clock, every wakeup late by:
+
+  | pull | 0 ms | 1 ms | 2 ms | 4 ms |
+  |---|---|---|---|---|
+  | 1214 px/s pattern, before | 637/637 | 637 | 628 | 519 |
+  | 1214 px/s pattern, now | 637 | 637 | 636 | 637 |
+  | 2000 px/s, before | 2000/2000 | 1500 | 999 | 600 |
+  | 2000 px/s, now | 2000 | 2000 | 1998 | 2000 |
+  | 1200 px/s, before | 1200/1200 | 1200 | 999 | 600 |
+  | 1200 px/s, now | 1200 | 1200 | 1199 | 1200 |
+
+- **Fixed:** a move may now cover what the pull does in 8 ms (`move_cap`:
+  at least 3 px, at most 50; the backlog 2 x that). Under ~375 px/s
+  nothing changes (still 3 px, which a normal pull never reaches). A long
+  stall (alt-tab) still can't be paid back in one jerk: at most one move
+  plus the backlog. `macro.move_rel`'s hard cap went from 3 to 50 px.
+  The speed note now turns red past 6250 px/s (50 px / 8 ms), which takes
+  a 2x multiplier on top of the strongest settings.
+- `bench_pull.py --fast` measures that pattern on the real loop.
+- **Recording:**
+  1. Your sprays show in gray next to the pattern's path, at the
+     multiplier in use (kept per gun until the app closes, never saved).
+  2. Sideways faster than the Sideways pattern goes (10 px per step) was
+     cut off at 10; now the step interval gets shorter, like for Vertical.
+     bench_record: late error 19.7 -> 17.0 px (1 spray), worst 48 -> 40.
+     With one spray an aim flick sideways now comes through in full
+     (late 25 -> 38 px): spray 3 times and it is left out.
+  3. 16 pattern points instead of 12: the pattern follows your sprays
+     within 7.7 px on average instead of 12.6 (bench players).
+  4. "Within N px" now means: of your sprays' path without the
+     overshoots (what the pattern was made to follow). It used to count
+     the overshoots taken out as misses (54 px for a sim player whose
+     pattern was fine). How much overshoot was taken out is said
+     separately.
+  5. Sideways 10% weaker / stronger in the graph's right-click menu, to
+     tune a recording without redoing it.
+- **Tried on the simulated player and dropped** (no better, or better
+  only in the model): starting the pattern 40-160 ms earlier to undo the
+  reaction lag (first 0.5 s 15.0 -> 9.6 px at 40 ms, but worst 48 -> 59 px,
+  and the best lead depends on the player), more or less smoothing (3 to
+  8 bins: within 1 px), lining the sprays up in time before taking the
+  middle (same, even with reaction times varying 110-190 ms), and
+  "refine": spraying with the pattern on while you correct what's left
+  (first 0.5 s 15 -> 9 px, but late 20 -> 26-50 px).
+- Tests: 305 (5 more).
+
 ## Ideas for next cycles (ranked)
 1. Copy a pattern from one gun or profile to another; import/export a
    pattern as text to share it.
 2. Record: trim a late start automatically (the graph shows it now, and you
    can drag it).
 3. Switch guns with the mouse wheel (needs a low-level mouse hook).
-4. Speeds above ~1000 px/s fall short when Windows wakes the thread late
-   (3 px per-move cap). Fixing it means loosening the safety cap. Owner's call.

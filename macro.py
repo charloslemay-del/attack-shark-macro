@@ -26,8 +26,11 @@ VK_F12 = 0x7B
 INPUT_MOUSE = 0
 MOUSEEVENTF_MOVE = 0x0001
 
-# Hard safety: never move more than this many pixels in a single step.
+# Most pixels per move at normal speeds. Fast pulls may move more at once
+# (ui.move_cap: what the pull covers in a few ms), never more than MAX_MOVE.
 MAX_STEP = 3
+# Hard safety: never move more than this many pixels in a single move.
+MAX_MOVE = 50
 
 # Defaults (tuned to be gentle: ~0.5px every 100ms = ~5px/sec).
 DEFAULT_PULL_Y = 0.5
@@ -103,8 +106,8 @@ def move_rel(dx: int, dy: int) -> None:
     if dx == 0 and dy == 0:
         return
     # Safety clamp so a bug or bad setting can never fling the view.
-    dx = max(-MAX_STEP, min(MAX_STEP, dx))
-    dy = max(-MAX_STEP, min(MAX_STEP, dy))
+    dx = max(-MAX_MOVE, min(MAX_MOVE, dx))
+    dy = max(-MAX_MOVE, min(MAX_MOVE, dy))
     _SINGLE_INPUT[0].type = INPUT_MOUSE
     _SINGLE_INPUT[0].union.mi.dx = dx
     _SINGLE_INPUT[0].union.mi.dy = dy

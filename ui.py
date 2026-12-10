@@ -44,15 +44,19 @@ X_MIN, X_MAX = -10.0, 10.0
 #   drift: sideways pull added to the Horizontal slider, in the same units
 #          (px per step, negative = left). () = none.
 PATTERN_T_MAX, PATTERN_T_STEP = 5000.0, 10.0
-PATTERN_MAX_POINTS = 12
+PATTERN_MAX_POINTS = 16
 STRENGTH_MIN, STRENGTH_MAX, STRENGTH_STEP = 0.0, 200.0, 5.0
 # Spray: no pull for the first `delay_ms` after you start firing, and none
 # after `limit_ms` (0 = no limit), e.g. about when the magazine is empty.
 DELAY_MIN, DELAY_MAX, DELAY_STEP = 0.0, 500.0, 10.0
 LIMIT_MIN, LIMIT_MAX, LIMIT_STEP = 0.0, 5000.0, 100.0
-# The 3 px per move safety cap keeps up with about this much (px/s) even
-# when Windows wakes the pull thread late; faster settings fall short.
-SAFE_SPEED = 1000.0
+# A move may cover what the pull does in this long (ms), at least 3 px: if
+# Windows wakes the pull thread late, the next move catches up at once.
+# The old fixed 3 px fell short above ~1000 px/s.
+CATCH_UP_MS = 8.0
+# Up to here (px/s) a late wakeup is caught up whatever the speed; faster
+# than that, the 50 px hard cap per move can fall short.
+SAFE_SPEED = m.MAX_MOVE / CATCH_UP_MS * 1000.0
 # Multipliers for every profile: sensitivity, and one per scope zoom.
 MULT_MIN, MULT_MAX, MULT_STEP = 0.25, 4.0, 0.05
 SCOPES = ("1x", "2x", "3x", "4x", "6x")
@@ -83,23 +87,29 @@ def _lr_rate(v):
 DRIFT_MIN, DRIFT_MAX, DRIFT_STEP = X_MIN, X_MAX, PULL_STEP
 
 
-def pull_tick(acc_x, acc_y, pull_x, pull_y, step_ms, dt_ms):
+def move_cap(peak):
+    """Most pixels per move for a pull that peaks at `peak` px/s: what it
+    covers in CATCH_UP_MS, at least m.MAX_STEP, at most m.MAX_MOVE."""
+    return int(_clamp(math.ceil(peak * CATCH_UP_MS / 1000.0), m.MAX_STEP, m.MAX_MOVE))
+
+
+def pull_tick(acc_x, acc_y, pull_x, pull_y, step_ms, dt_ms, cap=m.MAX_STEP):
     """One pass of the pull loop: how far to move now.
 
     Adds (pull per step) x (time passed / step interval) to the leftover
     fractions and moves the nearest whole number of pixels (never more
-    than the 3 px safety cap per move). Rounding to the nearest pixel,
+    than `cap` per move, see move_cap). Rounding to the nearest pixel,
     instead of cutting the fraction off, keeps the cursor within half a
     pixel of the ideal path instead of up to a whole pixel behind it.
     The rest is kept for next time, but never a backlog big enough to
-    cause a jerk. Returns (dx, dy, acc_x, acc_y).
+    cause a jerk (2 x cap). Returns (dx, dy, acc_x, acc_y).
     The macro and the preview both use this, so the preview is exact.
     """
     acc_x += pull_x * dt_ms / step_ms
     acc_y += pull_y * dt_ms / step_ms
-    sx = int(_clamp(math.floor(acc_x + 0.5), -m.MAX_STEP, m.MAX_STEP))
-    sy = int(_clamp(math.floor(acc_y + 0.5), -m.MAX_STEP, m.MAX_STEP))
-    limit = 2 * m.MAX_STEP
+    sx = int(_clamp(math.floor(acc_x + 0.5), -cap, cap))
+    sy = int(_clamp(math.floor(acc_y + 0.5), -cap, cap))
+    limit = 2 * cap
     return sx, sy, _clamp(acc_x - sx, -limit, limit), _clamp(acc_y - sy, -limit, limit)
 
 
@@ -200,6 +210,7 @@ class Spray:
         # also a pattern of one point, say 80% from the start).
         self.steady = not self.breaks
         self.sx, self.sy = self.rate(0.0)
+        self.cap = move_cap(self.peak())  # most pixels per move
 
     def is_open(self, t):
         """True between the start delay and the stop."""
@@ -305,7 +316,7 @@ def pull_path(pull_x, pull_y, step_ms, seconds=1.0, tick_ms=1.0, mult=1.0, delay
     for _ in range(int(round(seconds * 1000.0 / tick_ms))):
         mx, my = spray.moved(t, t + tick_ms)
         t += tick_ms
-        dx, dy, acc_x, acc_y = pull_tick(acc_x, acc_y, mx, my, 1.0, 1.0)
+        dx, dy, acc_x, acc_y = pull_tick(acc_x, acc_y, mx, my, 1.0, 1.0, spray.cap)
         x += dx
         y += dy
         points.append((x, y))
@@ -581,11 +592,19 @@ def pattern_from_takes(takes, step_ms):
         # ground than you did: the pull makes up for it.
         fitted = Spray(0.0, base, 1.0, curve=curve).moved(0.0, ms)[1]
         pull_y = base * step * want_y / fitted if fitted > 0 else base * step
-    if pull_y > Y_MAX:  # stronger than the slider goes: a shorter step interval
-        shorter = max(m.MIN_STEP_MS, math.floor(step * Y_MAX / pull_y))
+    # Stronger than the sliders go (Vertical 20, Sideways 10 px per step):
+    # a shorter step interval, so the same speed fits.
+    shorter = step
+    if pull_y > Y_MAX:
+        shorter = math.floor(step * Y_MAX / pull_y)
+    side_peak = max(abs(v) for v in vx)  # px per ms
+    if side_peak * step > DRIFT_MAX:
+        shorter = min(shorter, math.floor(DRIFT_MAX / side_peak))
+    if shorter < step:
+        shorter = max(m.MIN_STEP_MS, shorter)
         pull_y *= shorter / step
         step = float(shorter)
-    too_fast = pull_y > Y_MAX
+    too_fast = pull_y > Y_MAX or side_peak * step > DRIFT_MAX * 1.05
     pull_y = round(min(pull_y, Y_MAX), 2)
 
     side = [v * step for v in vx]  # px per step
@@ -601,14 +620,24 @@ def pattern_from_takes(takes, step_ms):
     vals = {"pull_x": 0.0, "pull_y": pull_y, "step_ms": step, "curve": curve,
             "drift": drift, "delay_ms": 0.0, "limit_ms": limit}
 
-    # How far the pull's path gets from yours, checked every 10 ms.
+    # How far the pull's path gets from what it was made to follow (your
+    # sprays' path without the overshoots), checked every 10 ms; and how
+    # much overshoot was taken out.
     path = pull_path(0.0, pull_y, step, ms / 1000.0, 1.0, 1.0, curve=curve, drift=drift)
-    err = max(math.hypot(path[i][0] - x, path[i][1] - y)
-              for t, (x, y) in zip(_check_times(ms), mine)
-              for i in [min(len(path) - 1, int(round(t)))])
+    edges = [0.0]
+    for w_ in width:
+        edges.append(edges[-1] + w_)
+    err = max(math.hypot(path[i][0] - path_x[k], path[i][1] - (down[k] - down[0]))
+              for k in range(n + 1) for i in [min(len(path) - 1, int(round(edges[k])))])
+    cleaned = 0.0
+    for t, (_x, y) in zip(_check_times(ms), mine):
+        k = min(n - 1, bisect.bisect_right(edges, t) - 1)
+        f = (t - edges[k]) / width[k]
+        cleaned = max(cleaned, abs(y - (down[k] + (down[k + 1] - down[k]) * f - down[0])))
     mults = sorted({mult for _s, _t, mult in good})
     info = {"ms": ms, "limit_ms": limit, "right": round(want_x), "down": round(want_y),
-            "error_px": err, "spread_px": spread, "takes": len(good),
+            "error_px": err, "spread_px": spread, "cleaned_px": cleaned, "takes": len(good),
+            "paths": [_take_path(smp, mult, take_ms) for smp, take_ms, mult in good],
             "mult": mults[0] if len(mults) == 1 else None,
             "points": (len(curve), len(drift)), "too_fast": too_fast}
     return vals, info
@@ -753,6 +782,10 @@ class Settings:
         self.capturing = None
         self.captured = None
         self._spray = (None, None)  # (what it was made from, Spray)
+        # The sprays of the last recording, per (profile, gun): each one's
+        # path every 10 ms before the multiplier, shown next to the
+        # pattern's path. Kept until the app closes, never saved.
+        self.recorded = {}
         self._defaults()
         self.gun[self.active] = FIRST_GUN
         self._store()
@@ -840,15 +873,21 @@ class Settings:
         self.bump()
 
     @_locked
-    def set_recorded(self, first, **kw):
+    def set_recorded(self, first, paths=(), **kw):
         """Values from a recording. Every take of one recording updates the
-        pattern, but Ctrl+Z goes back to before the recording in one step."""
+        pattern, but Ctrl+Z goes back to before the recording in one step.
+        `paths`: the sprays, for recorded_paths()."""
+        self.recorded[(self.active, self.current_gun())] = tuple(tuple(p) for p in paths)
         self.checkpoint()  # changes made before stay their own step
         self.set(**kw)
         if first:
             self.checkpoint()
         else:
             self.committed = self._state()
+
+    def recorded_paths(self):
+        """The sprays recorded for the gun in use since the app started."""
+        return self.recorded.get((self.active, self.current_gun()), ())
 
     # --- profiles
     def names(self):
@@ -1488,8 +1527,10 @@ class MacroWorker(threading.Thread):
         text = (f"Recorded {sprays}{why}, {info['ms'] / 1000:.1f} s: {info['down']} px down, "
                 f"{abs(info['right'])} px {'right' if info['right'] >= 0 else 'left'}, "
                 f"within {info['error_px']:.0f} px")
+        if info["cleaned_px"] >= 3:
+            text += f". Overshoots taken out: up to {info['cleaned_px']:.0f} px"
         if n > 1:
-            text += f" (your sprays differed by up to {info['spread_px']:.0f} px)"
+            text += f". Your sprays differed by up to {info['spread_px']:.0f} px"
         stop = info["limit_ms"] / 1000  # the gun recorded for, maybe not the one in use now
         text += f". Stops after {stop:.1f} s, where you stopped"
         if info["mult"] not in (None, 1.0):
@@ -1544,7 +1585,7 @@ class MacroWorker(threading.Thread):
             return
         self.rec_takes.append(take)
         vals, self.rec_info = pattern_from_takes(self.rec_takes, self.rec_step)
-        s.set_recorded(len(self.rec_takes) == 1, **vals)
+        s.set_recorded(len(self.rec_takes) == 1, self.rec_info["paths"], **vals)
         n = len(self.rec_takes)
         if n >= REC_TAKES:
             self._finish_recording()
@@ -1577,7 +1618,7 @@ class MacroWorker(threading.Thread):
         recoil pattern), rounded to whole pixels, and sleeps until the next
         pixel is due. That keeps the average speed exact whatever the step
         interval is, sends each pixel on time, never loses the part of a
-        move that is over the 3 px safety cap (it is carried to the next
+        move that is over the per-move cap (it is carried to the next
         move), and never moves after a button is released (the buttons are
         read right before every move). Armed, it watches the buttons every
         millisecond; hotkeys are read every 4 ms, so no tap is missed.
@@ -1639,7 +1680,7 @@ class MacroWorker(threading.Thread):
             # the start delay ended, the pattern turned or it stopped in
             # between; rounded to whole pixels, the rest carried over.
             mx, my = spray.moved(pull_ms - dt_ms, pull_ms)
-            sx, sy, acc_x, acc_y = pull_tick(acc_x, acc_y, mx, my, 1.0, 1.0)
+            sx, sy, acc_x, acc_y = pull_tick(acc_x, acc_y, mx, my, 1.0, 1.0, spray.cap)
 
             # Wiggle only while the macro is pulling (not during the start
             # delay, after a stop, or while the curve is at 0%).
@@ -1730,6 +1771,7 @@ CARD_EDGE = "#e3e6f1"
 TEXT = "#1e2240"
 MUTED = "#8a90a8"
 TRACK = "#e4e6f2"
+TRACE = "#b9bdcf"  # your recorded sprays, under the pattern's path
 ACCENT = "#6c5ce7"
 GRAD_A = "#8e7cff"
 GRAD_B = "#5a46d6"
@@ -2581,9 +2623,14 @@ class App:
             menu.add_command(label=label, command=lambda p=pts: s.set(**{tab: p}))
         if tab == "drift":
             menu.add_separator()
+            on = "normal" if s.drift else "disabled"
             menu.add_command(label="Mirror: swap left and right",
                              command=lambda: s.set(drift=tuple((t, -v) for t, v in s.drift)),
-                             state="normal" if s.drift else "disabled")
+                             state=on)
+            # Tune a recording that goes too far (or not far enough) sideways.
+            for label, k in (("Sideways 10% weaker", 0.9), ("Sideways 10% stronger", 1.1)):
+                menu.add_command(label=label, state=on, command=lambda k=k: s.set(
+                    drift=tuple((t, round(v * k, 2)) for t, v in s.drift)))
         menu.tk_popup(e.x_root, e.y_root)
         return menu
 
@@ -2763,8 +2810,11 @@ class App:
             s.pull_x, s.pull_y, s.step_ms, seconds=secs, mult=s.mult(), delay_ms=s.delay_ms,
             limit_ms=s.limit_ms, curve=s.curve, drift=s.drift)
         self.preview_at = None
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
+        # Your recorded sprays (gray), at the multiplier in use like the pull.
+        k = s.mult()
+        mine = [[(x * k, y * k) for x, y in p] for p in s.recorded_paths() if len(p) > 1]
+        xs = [p[0] for p in pts] + [q[0] for p in mine for q in p]
+        ys = [p[1] for p in pts] + [q[1] for p in mine for q in p]
         w, h = max(xs) - min(xs), max(ys) - min(ys)
         c.create_text(bx2 - 7, by2 - 5, text=f"{secs:g} s", anchor="se", fill=MUTED,
                       font=(FONT, 7), tags="preview")
@@ -2783,6 +2833,12 @@ class App:
             return ox + p[0] * scale, oy + p[1] * scale
 
         self.preview_at = at
+        for path in mine:
+            c.create_line(*[v for q in path for v in at(q)], fill=TRACE, width=1,
+                          tags="preview")
+        if mine:
+            c.create_text(bx1 + 7, by1 + 19, text="gray: you", anchor="nw", fill=MUTED,
+                          font=(FONT, 7), tags="preview")
         line = []
         for p in pts[::10]:
             line.extend(at(p))
