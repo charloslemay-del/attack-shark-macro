@@ -182,3 +182,20 @@ def open_window_exes() -> list:
 
     user32.EnumWindows(_ENUM_PROC(visit), 0)
     return sorted(found)
+
+
+# ------------------------------------------------------------ scheduling
+
+THREAD_PRIORITY_TIME_CRITICAL = 15
+kernel32.GetCurrentThread.restype = wintypes.HANDLE
+kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+kernel32.GetThreadPriority.argtypes = [wintypes.HANDLE]
+kernel32.GetThreadPriority.restype = ctypes.c_int
+
+
+def raise_thread_priority() -> bool:
+    """Run the calling thread above every normal program's threads, so a
+    game using all CPU cores can't make it wake up late. Safe because the
+    pull loop sleeps between moves and uses about 1% of one core."""
+    return bool(kernel32.SetThreadPriority(kernel32.GetCurrentThread(),
+                                           THREAD_PRIORITY_TIME_CRITICAL))

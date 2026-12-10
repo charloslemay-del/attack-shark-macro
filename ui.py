@@ -550,6 +550,7 @@ class MacroWorker(threading.Thread):
             held[vk] = now
 
     def run(self):
+        m.raise_thread_priority()
         m.winmm.timeBeginPeriod(1)
         try:
             while not self.stop_event.is_set():
