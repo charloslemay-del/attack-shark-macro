@@ -132,6 +132,19 @@ real mouse or keyboard.
   means busy-waiting, which burns a whole core. Not worth it: a 1000 Hz mouse
   reports every 1 ms and one frame at 240 fps is 4.2 ms.
 
+## Recoil curve (owner asked, inspired by other recoil scripts)
+- Public recoil scripts mostly add per-gun patterns, a start delay and a
+  sensitivity multiplier. The owner picked the curve first.
+- Each profile has *Change after* (0-2000 ms, 0 = off) and *Then pull at*
+  (0-200%). `curve_scale()` gives the factor (straight 100 ms ramp); the
+  loop and `pull_path()` both use it, so the preview stays exact and grows
+  to show the whole curve. Old settings files load with the curve off.
+- 17 tests: scale, path, loop vs preview (also with late wake-ups), curve
+  restarts on every pull (checked it fails if the reset is removed),
+  settings round trip, clamping, junk values. Window is 162 px taller.
+
 ## Ideas for next cycles (ranked)
-1. Speeds above ~1000 px/s fall short when Windows wakes the thread late
+1. Start delay and a global sensitivity multiplier (from other recoil
+   scripts; offered to the owner).
+2. Speeds above ~1000 px/s fall short when Windows wakes the thread late
    (3 px per-move cap). Fixing it means loosening the safety cap. Owner's call.
