@@ -511,6 +511,19 @@ Owner's answers: almost every recording, early and late in the spray,
   imports too. settings.json.before-import keeps the state before.
 - Tests: 336 (6 more).
 
+## Switch guns by the weapon on screen (owner: "do the one but I don't want it to take a lot of performance")
+- Optional (Settings > Weapon on screen). A thread reads one box at the
+  bottom right (HUD_BOX, about 370 x 110 px at 1080p) every 0.25 s with
+  Desktop Duplication, keeps every 3rd pixel each way (~4,400 values),
+  takes out brightness and contrast, and compares with each taught gun
+  (correlation >= 0.85 and 0.04 ahead of the next; seen twice in a row
+  before switching). Only while armed, not while pulling or recording.
+- Teaching: picking a gun by hand (F2 or its key) while armed, with the
+  game in front, stores the look 0.6 s later; a look already stored for
+  another gun moves to this one.
+- Cost: measured with tests/probe_hud.py on the owner's PC (see the PR).
+- Tests: 344 (8 more).
+
 ## Ideas for next cycles (ranked)
 1. Copy a pattern from one gun or profile to another; import/export a
    pattern as text to share it.
