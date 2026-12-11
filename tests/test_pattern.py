@@ -662,3 +662,29 @@ class PatternGraphTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScreenNoiseTest(unittest.TestCase):
+    """A recording from the screen with tracking noise must not become a pattern that sprays everywhere."""
+
+    def take(self, zigzag):
+        smp = []
+        for k in range(140):
+            dx = (zigzag if k % 2 else -zigzag) * 1.0
+            smp.append((k * 10.0, dx, 1.0))
+        return smp, 1400.0, 1.0
+
+    def test_clean_take_is_not_noisy(self):
+        _vals, info = ui.pattern_from_takes([self.take(0.0)], 10.0, ui.REC_SMOOTH_SCREEN,
+                                            ui.REC_SMOOTH_SIDE_SCREEN)
+        self.assertFalse(info["noisy"])
+
+    def test_back_and_forth_take_is_noisy_and_sideways_is_smoothed(self):
+        # a take whose sideways speed swings hard every ~100 ms
+        smp = [(k * 10.0, (8.0 if (k // 10) % 2 else -8.0), 1.0) for k in range(140)]
+        vals, info = ui.pattern_from_takes([(smp, 1400.0, 1.0)], 10.0, ui.REC_SMOOTH_SCREEN,
+                                           ui.REC_SMOOTH_SIDE_SCREEN)
+        self.assertTrue(info["noisy"])
+        raw, _ = ui.pattern_from_takes([(smp, 1400.0, 1.0)], 10.0, ui.REC_SMOOTH_SCREEN)
+        self.assertLess(max(abs(v) for _t, v in vals["drift"]),
+                        max(abs(v) for _t, v in raw["drift"]))

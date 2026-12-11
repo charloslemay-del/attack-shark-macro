@@ -379,6 +379,9 @@ BEEP_READY = ((1000, 70), (0, 60), (1000, 70))      # calibrated: fire now
 BEEP_SAVED = ((1300, 110),)                         # a spray was saved
 BEEP_FAIL = ((300, 300),)                           # try again
 REC_SMOOTH_SCREEN = 3         # bins each side for a recording from the screen: no hand to catch up
+REC_SMOOTH_SIDE_SCREEN = 20   # ... sideways: 410 ms, the screen's tracking noise shows most there
+REC_NOISY_PX = 250            # sideways back-and-forth (px) that is more than noise-free tracking gives
+REC_NOISY_RATIO = 1.5         # ... plus this much times the way down
 
 
 def _smooth(values, radius=REC_SMOOTH, widths=None):
@@ -532,7 +535,7 @@ def pattern_from_recording(samples, ms, step_ms, mult=1.0):
     return pattern_from_takes([(samples, ms, mult)], step_ms)
 
 
-def pattern_from_takes(takes, step_ms, smooth=REC_SMOOTH_RISING):
+def pattern_from_takes(takes, step_ms, smooth=REC_SMOOTH_RISING, side_smooth=0):
     """Pull values that redo sprays you countered by hand.
 
     `takes`: one (samples, ms, mult) per spray: (ms after you started
@@ -541,6 +544,8 @@ def pattern_from_takes(takes, step_ms, smooth=REC_SMOOTH_RISING):
     `step_ms`: your Step interval (kept unless the pull is too strong for
     the slider). `smooth`: bins each side the pull down is smoothed over
     (less for a recording from the screen, which has no hand catching up).
+    `side_smooth`: the same for the sideways speed (0 = as recorded; the
+    screen's tracking noise needs it).
 
     With several sprays, what they have in common counts: at every moment
     the middle one of their speeds (two: the average), so an aim move or a
@@ -577,6 +582,9 @@ def pattern_from_takes(takes, step_ms, smooth=REC_SMOOTH_RISING):
     # going back up: recoil only ever kicks up, so moving the mouse up again
     # was fixing an overshoot. Keeping the overshoot without the fix made
     # the pull overshoot every time.
+    travel_x = sum(abs(v) * w_ for v, w_ in zip(vx, width))  # px left and right, all told
+    if side_smooth:
+        vx = _smooth(vx, side_smooth, width)
     path_x, path_y = [0.0], [0.0]
     for k in range(n):
         path_x.append(path_x[-1] + vx[k] * width[k])
@@ -664,7 +672,9 @@ def pattern_from_takes(takes, step_ms, smooth=REC_SMOOTH_RISING):
             "error_px": err, "spread_px": spread, "cleaned_px": cleaned, "takes": len(good),
             "paths": [_take_path(smp, mult, take_ms) for smp, take_ms, mult in good],
             "mult": mults[0] if len(mults) == 1 else None,
-            "points": (len(curve), len(drift)), "too_fast": too_fast}
+            "points": (len(curve), len(drift)), "too_fast": too_fast,
+            "travel_x": travel_x,
+            "noisy": travel_x > REC_NOISY_PX + REC_NOISY_RATIO * abs(want_y)}
     return vals, info
 
 
@@ -2001,6 +2011,7 @@ class MacroWorker(threading.Thread):
         """A spray is done: make the pattern again with it."""
         s = self.s
         smooth = REC_SMOOTH_SCREEN if self.rec_screen else REC_SMOOTH_RISING
+        side = REC_SMOOTH_SIDE_SCREEN if self.rec_screen else 0
         if here != self.rec_for:  # switched during the spray: not this gun's
             if self.rec_takes:
                 self._finish_recording(f" for {self.rec_for[1]}")
@@ -2008,7 +2019,7 @@ class MacroWorker(threading.Thread):
                 self._record_said("You switched guns: spray again",
                                   "Switched guns: spray again")
             return
-        if pattern_from_takes([take], self.rec_step, smooth) is None:
+        if pattern_from_takes([take], self.rec_step, smooth, side) is None:
             if self.rec_screen:
                 m.beep(*BEEP_FAIL)
                 self._record_said("Too short, or the view didn't move (lost the picture?): "
@@ -2018,8 +2029,16 @@ class MacroWorker(threading.Thread):
             self._record_said("Too short, or the mouse didn't move: spray again",
                               "Too short or no movement: spray again")
             return
+        one = pattern_from_takes([take], self.rec_step, smooth, side)[1]
+        if self.rec_screen and one["noisy"]:  # the picture wasn't tracked well: keep what we had
+            m.beep(*BEEP_FAIL)
+            self._record_said(f"Not saved: the aim jumped {one['travel_x']:.0f} px left and right "
+                              f"while you sprayed, which the screen tracking got wrong (smoke, "
+                              f"flashes, a plain wall?). Spray again at a wall with some detail",
+                              "Not saved: tracking was noisy. Spray again at a wall with detail")
+            return
         self.rec_takes.append(take)
-        vals, self.rec_info = pattern_from_takes(self.rec_takes, self.rec_step, smooth)
+        vals, self.rec_info = pattern_from_takes(self.rec_takes, self.rec_step, smooth, side)
         s.set_recorded(len(self.rec_takes) == 1, self.rec_info["paths"], **vals)
         n = len(self.rec_takes)
         if self.rec_screen:
