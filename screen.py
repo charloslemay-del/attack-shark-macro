@@ -957,7 +957,10 @@ class Capture:
 # Which gun you hold, from the weapon icon in the game's HUD (bottom right
 # in R6), so the macro can switch to that gun's pattern by itself. Only a
 # small box is read, a few times a second, every 3rd pixel each way.
-HUD_BOX = (0.79, 0.87, 0.985, 0.975)  # left, top, right, bottom (fractions of the screen)
+# R6 (seen on the owner's PC at 1280x960): the weapon icons, one row per
+# weapon, the one in hand on a light panel. Just the icon column: the ammo
+# count next to it changes as you fire, and would make the match worse.
+HUD_BOX = (0.806, 0.858, 0.852, 0.956)  # left, top, right, bottom (fractions of the screen)
 HUD_STEP = 3            # px: keep every 3rd pixel each way
 HUD_EVERY_S = 0.25      # how often the box is read
 HUD_MATCH = 0.85        # correlation that counts as the same icon

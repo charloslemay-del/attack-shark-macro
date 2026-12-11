@@ -521,7 +521,17 @@ Owner's answers: almost every recording, early and late in the spray,
 - Teaching: picking a gun by hand (F2 or its key) while armed, with the
   game in front, stores the look 0.6 s later; a look already stored for
   another gun moves to this one.
-- Cost: measured with tests/probe_hud.py on the owner's PC (see the PR).
+- Cost, measured in R6 on the owner's PC (tests/probe_hud.py, the
+  first, wider box): 36 reads in 10 s, 0.43 ms each, 0.16% of one core.
+- Seen there: the game runs 1280x960 (exclusive fullscreen, desktop
+  1920x1080); the HUD has one row per weapon, the one in hand on a light
+  panel, icons only (no names), ammo next to them. The box is now just
+  the icon column (the ammo count changes as you fire).
+- Found there: alt-tab changes the screen mode, Desktop Duplication drops
+  (AccessLost) and starting it again can fail while the mode changes;
+  that left it empty and the reader died ("NULL pointer access"). Now a
+  read with nothing open tries to open it again and says AccessLost if it
+  can't yet; both the recorder and the reader keep trying.
 - Tests: 344 (8 more).
 
 ## Ideas for next cycles (ranked)
