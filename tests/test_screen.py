@@ -382,6 +382,8 @@ class ScreenLoopTest(unittest.TestCase):
         self.assertEqual(s.limit_ms, 1200.0)
         self.assertTrue(s.notice[1].startswith("Recorded 1 spray"), s.notice[1])
         self.assertIn("from the screen", s.notice[1])
+        self.assertIn(f"Saved to {s.active} / {s.current_gun()}: Vertical ", s.notice[1])
+        self.assertIn("Interval ", s.notice[1])
 
     def test_correcting_fixes_the_pattern_while_it_pulls(self):
         s, worker, clock, inp = self.start(seconds=5.0)
