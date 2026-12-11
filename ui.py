@@ -1616,6 +1616,7 @@ class MacroWorker(threading.Thread):
         self.rec_mult = 1.0
         self.rec_takes = []    # (samples, ms, multiplier) of each spray so far
         self.rec_for = None    # (profile, gun) the sprays are for
+        self.rec_saved = ""    # where the last spray went and its numbers, for the messages
         self.rec_step = 0.0
         self.rec_info = None
         # Recording from the screen: "aim" (waiting for you to hold still),
@@ -1763,6 +1764,8 @@ class MacroWorker(threading.Thread):
     # --- recording a pattern
     def _record_said(self, text, short=None):
         """`text` on the HUD, `short` (or text) under the pattern graph."""
+        if self.rec_saved and self.record is not None:
+            text += ". " + self.rec_saved
         self.s.say(text)
         self.record_note = (self.record_note[0] + 1, short or text)
 
@@ -1830,6 +1833,7 @@ class MacroWorker(threading.Thread):
         self.record = None
         self.spray_ms = -1.0
         self.rec_takes = []
+        self.rec_saved = ""
         if raw is not None:
             raw.stop()
         if cap is not None:
@@ -1938,6 +1942,7 @@ class MacroWorker(threading.Thread):
     def _finish_recording(self, why=""):
         info = self.rec_info
         n = len(self.rec_takes)
+        saved, self.rec_saved = self.rec_saved, ""
         self._stop_recording()
         sprays = f"{n} spray" + ("s" if n > 1 else "")
         text = (f"Recorded {sprays}{why}, {info['ms'] / 1000:.1f} s: {info['down']} px down, "
@@ -1958,6 +1963,8 @@ class MacroWorker(threading.Thread):
             text += f". Your x{info['mult']:.2f} multiplier was taken out"
         if info["too_fast"]:
             text += ". Faster than the pull goes: it falls short"
+        if saved:
+            text += ". " + saved
         self._record_said(text, f"Recorded {sprays}: within {info['error_px']:.0f} px, "
                                 f"stops at {stop:.1f} s")
 
@@ -2040,6 +2047,8 @@ class MacroWorker(threading.Thread):
         self.rec_takes.append(take)
         vals, self.rec_info = pattern_from_takes(self.rec_takes, self.rec_step, smooth, side)
         s.set_recorded(len(self.rec_takes) == 1, self.rec_info["paths"], **vals)
+        self.rec_saved = (f"Saved to {here[0]} / {here[1]}: Vertical {vals['pull_y']:.2f}, "
+                          f"Interval {vals['step_ms']:.0f} ms, Stop after {vals['limit_ms'] / 1000:.1f} s")
         n = len(self.rec_takes)
         if self.rec_screen:
             m.beep(*BEEP_SAVED)
