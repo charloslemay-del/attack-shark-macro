@@ -739,17 +739,25 @@ if ctypes is not None and sys.platform == "win32":  # pragma: no cover - Windows
             self.format = fmt
 
         def reopen(self):
-            self._duplicate()
+            _release(self.dupl)  # grab() starts it again
 
         def grab(self, timeout_ms=50):
             """(time, green bytes, pixels per row) of the patches side by
-            side, or None if no new frame came."""
+            side, or None if no new frame came. AccessLost while the
+            screen is changing mode (a game going fullscreen at another
+            resolution): try again a bit later."""
+            if not self.dupl.value:  # lost at the last mode change: start again
+                try:
+                    self._duplicate()
+                except CaptureError:
+                    raise AccessLost()
             info = DXGI_OUTDUPL_FRAME_INFO()
             res = ctypes.c_void_p()
             hr = _com(self.dupl, 8, ctypes.c_uint(timeout_ms), ctypes.byref(info), ctypes.byref(res))
             if _hr(hr) == DXGI_ERROR_WAIT_TIMEOUT:
                 return None
             if _hr(hr) == DXGI_ERROR_ACCESS_LOST:
+                _release(self.dupl)
                 raise AccessLost()
             if hr < 0:
                 raise CaptureError(f"no frame ({_hr(hr):#x})")
@@ -928,14 +936,11 @@ class Capture:
                 try:
                     got = grab.grab(50)
                     fails = 0
-                except AccessLost:
+                except AccessLost:  # grab() tries again next time
+                    fails += 1
+                    if fails > 200:  # 10 s
+                        raise CaptureError("the screen stayed unavailable")
                     time.sleep(0.05)
-                    try:
-                        grab.reopen()
-                    except Exception:
-                        fails += 1
-                        if fails > 40:
-                            raise
                     continue
                 if got is None:
                     continue
@@ -1070,11 +1075,8 @@ class HudWatcher:
                 c0 = time.thread_time()
                 try:
                     got = grab.grab(20)
-                except AccessLost:
-                    try:
-                        grab.reopen()
-                    except Exception:
-                        pass
+                except AccessLost:  # the next read tries again
+                    self.cpu_s += time.thread_time() - c0
                     continue
                 if got is not None:
                     t, green, pitch = got
