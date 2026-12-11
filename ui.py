@@ -373,6 +373,7 @@ REC_SOURCES = ("mouse", "screen", "correct")
 AIM_STILL_S = 0.5             # screen: held still this long (right click held) starts calibrating
 AIM_STILL_COUNTS = 4          # ... moving less than this (counts) in that time
 SCREEN_SETTLE_S = 0.08        # screen: wait this long past the input lag after a spray
+HUD_TEACH_S = 0.6             # after picking a gun by hand, the game has switched by then
 BEEP_START = ((700, 80),)                           # calibrating
 BEEP_READY = ((1000, 70), (0, 60), (1000, 70))      # calibrated: fire now
 BEEP_SAVED = ((1300, 110),)                         # a spray was saved
@@ -844,6 +845,12 @@ class Settings:
         # Record from "mouse" (you pull against the recoil by hand) or
         # "screen" (the game's own recoil, seen on the screen).
         self.rec_source = "mouse"
+        # Switch guns by the weapon on screen: off, or on with each gun's
+        # look learned when you pick it by hand ({profile: {gun: text}}).
+        self.auto_gun = False
+        self.gun_icons = {}
+        self._icon_cache = {}
+        self.hud_box = screen.HUD_BOX
         # Choosing a new key: the window sets `capturing` to an action, the
         # macro thread puts the next key pressed in `captured`.
         self.capturing = None
@@ -1007,6 +1014,7 @@ class Settings:
         self.guns[name] = dict(self.guns[old])
         self.gun[name] = self.gun[old]
         self.gun_keys[name] = dict(self.gun_keys.get(old, {}))
+        self.gun_icons[name] = dict(self.gun_icons.get(old, {}))
         self.profiles[name] = self._snapshot()
         self.active = name
         self.bump()
@@ -1018,7 +1026,7 @@ class Settings:
         if not new or new in self.profiles or old not in self.profiles:
             return False
         self.profiles = {(new if k == old else k): v for k, v in self.profiles.items()}
-        for table in (self.links, self.guns, self.gun, self.gun_keys):
+        for table in (self.links, self.guns, self.gun, self.gun_keys, self.gun_icons):
             if old in table:
                 table[new] = table.pop(old)
         if self.active == old:
@@ -1031,7 +1039,7 @@ class Settings:
         if name not in self.profiles or len(self.profiles) <= 1:
             return False
         del self.profiles[name]
-        for table in (self.links, self.guns, self.gun, self.gun_keys):
+        for table in (self.links, self.guns, self.gun, self.gun_keys, self.gun_icons):
             table.pop(name, None)
         if self.active == name:
             self.use(self.names()[0])
@@ -1144,9 +1152,9 @@ class Settings:
         if not new or new in guns or old not in guns:
             return False
         self.guns[self.active] = {(new if k == old else k): v for k, v in guns.items()}
-        keys = self.gun_keys.get(self.active, {})
-        if old in keys:
-            keys[new] = keys.pop(old)
+        for table in (self.gun_keys.get(self.active, {}), self.gun_icons.get(self.active, {})):
+            if old in table:
+                table[new] = table.pop(old)
         if self.gun.get(self.active) == old:
             self.gun[self.active] = new
         self.bump()
@@ -1159,6 +1167,7 @@ class Settings:
             return False
         del guns[name]
         self.gun_keys.get(self.active, {}).pop(name, None)
+        self.gun_icons.get(self.active, {}).pop(name, None)
         if self.current_gun() == name:
             first = next(iter(guns))
             self.gun[self.active] = first
@@ -1166,6 +1175,36 @@ class Settings:
             self._apply(guns[first])
         self.bump()
         return True
+
+    # --- the weapon on screen picks the gun (auto_gun)
+    @_locked
+    def set_auto_gun(self, on):
+        self.auto_gun = bool(on)
+        self.bump()
+
+    @_locked
+    def set_gun_icon(self, gun, sig):
+        """What `gun`'s weapon looks like on screen (None: forget it). Other
+        guns of the profile with the same look lose it: one look, one gun."""
+        icons = self.gun_icons.setdefault(self.active, {})
+        if sig is None:
+            icons.pop(gun, None)
+        elif gun in self.guns.get(self.active, {}):
+            for other, text in list(icons.items()):
+                if other != gun and screen.similarity(sig, screen.unpack(text)) >= screen.HUD_MATCH:
+                    del icons[other]
+            icons[gun] = screen.pack(sig)
+        self.bump()
+
+    def icons(self):
+        """{gun: signature} of the profile in use."""
+        out = {}
+        for gun, text in self.gun_icons.get(self.active, {}).items():
+            cached = self._icon_cache.get(text)
+            if cached is None:
+                cached = self._icon_cache[text] = screen.unpack(text)
+            out[gun] = cached
+        return out
 
     def gun_key_ok(self, vk):
         """A key can pick a gun unless it can't be a hotkey at all, or it
@@ -1451,6 +1490,21 @@ class Settings:
         self.hip_mult = self._clean_mult(data.get("hip_mult", 1.0))
         src = data.get("rec_source")
         self.rec_source = src if src in REC_SOURCES else "mouse"
+        self.auto_gun = _flag(data.get("auto_gun", False), False)
+        icons = data.get("gun_icons")
+        self.gun_icons = {}
+        if isinstance(icons, dict):
+            for p, guns_ in icons.items():
+                if p in self.profiles and isinstance(guns_, dict):
+                    self.gun_icons[p] = {g: t for g, t in guns_.items()
+                                         if g in self.guns[p] and isinstance(t, str)}
+        box = data.get("hud_box")
+        try:
+            box = tuple(float(v) for v in box)
+            ok = len(box) == 4 and 0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1
+        except (TypeError, ValueError):
+            ok = False
+        self.hud_box = box if ok else screen.HUD_BOX
         # Gun keys last: one that is now a hotkey or the crouch key, or
         # picks two guns, is dropped.
         for name, keys in self.gun_keys.items():
@@ -1504,6 +1558,8 @@ class Settings:
                                "crouch_mult": self.crouch_mult,
                                "hip": self.hip, "hip_mult": self.hip_mult,
                                "rec_source": self.rec_source,
+                               "auto_gun": self.auto_gun, "gun_icons": self.gun_icons,
+                               "hud_box": list(self.hud_box),
                                "profiles": profiles, "links": self.links,
                                "keys": self.keys}, indent=2)
         tmp = SETTINGS_PATH + ".tmp"
@@ -1522,6 +1578,7 @@ class MacroWorker(threading.Thread):
 
     raw_factory = rawmouse.RawMouse  # reads the real mouse while recording
     screen_factory = screen.Capture  # watches the screen while recording from it
+    hud_factory = screen.HudWatcher  # reads the weapon on screen (auto_gun)
 
     def __init__(self, settings):
         super().__init__(daemon=True)
@@ -1556,6 +1613,13 @@ class MacroWorker(threading.Thread):
         # "settling" (the screen is a bit behind: waiting for the spray's
         # last frames).
         self.rec_screen = False
+        # Switching guns by the weapon on screen.
+        self.hud = None
+        self.next_hud = 0.0
+        self.hud_seen = 0.0     # time of the last read looked at
+        self.hud_pending = None  # a gun seen once; switched to when seen twice in a row
+        self.teach_at = 0.0     # learn the look of the gun picked by hand at this time
+        self.teach_gun = None
         self.rec_correct = False  # screen, with the macro pulling: fixes the pattern in use
         self.rec_sent = []     # the macro's moves during this spray: (time, dx, dy)
         self.rec_left = []     # correcting: how far the aim still moved, per spray (px)
@@ -1615,6 +1679,7 @@ class MacroWorker(threading.Thread):
         elif action == "next_gun":
             s.next_gun(-1 if m.is_pressed(VK_SHIFT) else 1)
             s.say(f"Gun: {s.current_gun()}")
+            self._picked_by_hand()
         elif action == "record":
             self._toggle_record()
         elif action in ("slower", "faster"):
@@ -1634,6 +1699,56 @@ class MacroWorker(threading.Thread):
 
     def _capture_keys(self):
         return CROUCH_CAPTURE_KEYS if self.s.capturing == "crouch" else CAPTURE_KEYS
+
+    # --- the weapon on screen picks the gun
+    def _picked_by_hand(self):
+        """You picked a gun with F2 or its key: with auto_gun on, learn what
+        it looks like on screen once the game has switched to it."""
+        if self.s.auto_gun and not m.foreground_is_own():
+            self.teach_at = time.perf_counter() + HUD_TEACH_S
+            self.teach_gun = self.s.current_gun()
+
+    def _stop_hud(self):
+        hud, self.hud = self.hud, None
+        if hud is not None:
+            hud.stop()
+
+    def _auto_gun(self, t):
+        """A few times a second while armed: which weapon is on screen, and
+        the gun for it. Nothing while pulling or recording."""
+        s = self.s
+        if not (s.auto_gun and self.caps and s.enabled and self.record is None):
+            self._stop_hud()
+            self.teach_at = 0.0
+            return
+        if self.hud is None:
+            self.hud = self.hud_factory(s.hud_box)
+            self.hud.start()
+            self.hud_pending = None
+        if self.pulling or t < self.next_hud:
+            return
+        self.next_hud = t + screen.HUD_EVERY_S
+        seen, sig = self.hud.latest
+        if sig is None or seen == self.hud_seen:
+            return
+        self.hud_seen = seen
+        if self.teach_at and seen >= self.teach_at:
+            gun, self.teach_at = self.teach_gun, 0.0
+            if gun == s.current_gun():
+                s.set_gun_icon(gun, sig)
+                s.say(f"Learned what {gun} looks like")
+            return
+        if self.teach_at:
+            return  # the game is still switching
+        gun, _score = screen.best_match(sig, s.icons())
+        if gun is None or gun == s.current_gun():
+            self.hud_pending = None
+        elif gun == self.hud_pending:
+            self.hud_pending = None
+            if s.use_gun(gun):
+                s.say(f"Gun: {gun} (seen)")
+        else:
+            self.hud_pending = gun
 
     # --- recording a pattern
     def _record_said(self, text, short=None):
@@ -1943,6 +2058,7 @@ class MacroWorker(threading.Thread):
         finally:
             m.winmm.timeEndPeriod(1)
             self._stop_recording()
+            self._stop_hud()
 
     def _loop(self):
         """Main loop.
@@ -2069,6 +2185,7 @@ class MacroWorker(threading.Thread):
         if self.record_request:  # the window's Record button
             self.record_request = False
             self._toggle_record()
+        self._auto_gun(time.perf_counter())
 
         s = self.s
         # Weapon keys: while armed, your key for a gun in the game (say 1)
@@ -2078,6 +2195,7 @@ class MacroWorker(threading.Thread):
             if now and not down.get(vk, True) and self.caps and s.capturing is None:
                 if gun != s.current_gun() and s.use_gun(gun):
                     s.say(f"Gun: {gun}")
+                    self._picked_by_hand()
             down[vk] = now
         # Crouch: held, or (toggle) flipped by each tap while armed.
         vk = s.crouch_key
@@ -2898,6 +3016,14 @@ class App:
                          command=lambda: self._choose_gun_key(gun))
         if key is not None:
             menu.add_command(label="No weapon key", command=lambda: s.set_gun_key(gun, None))
+        if s.auto_gun or gun in s.gun_icons.get(s.active, {}):
+            menu.add_separator()
+            if gun in s.gun_icons.get(s.active, {}):
+                menu.add_command(label="Look on screen: learned", state="disabled")
+                menu.add_command(label="Forget its look", command=lambda: s.set_gun_icon(gun, None))
+            else:
+                menu.add_command(label="Look on screen: not learned yet (pick it in game)",
+                                 state="disabled")
         menu.tk_popup(e.x_root, e.y_root)
         return menu
 
@@ -3364,6 +3490,7 @@ class App:
                                   justify="left", wraplength=320)
         self.file_note.grid(row=row + 3, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
+
         self.mult_boxes = []
 
         def mult_row(f, row, text, get, put):
@@ -3421,6 +3548,17 @@ class App:
                  lambda v: s.set_hip(mult=v))
 
         row += 1
+        title(right, row, "Weapon on screen", 14)
+        note(right, row + 1, "While armed, the macro checks the weapon in the bottom right\n"
+                            "corner 4 times a second and picks that gun. Teach it once:\n"
+                            "in the game, holding the weapon, pick its gun with F2 or the\n"
+                            "gun's key. Each gun's menu can forget what it learned.")
+        self.auto_gun_var = tk.BooleanVar(value=s.auto_gun)
+        tk.Checkbutton(right, text="Switch guns by the weapon on screen", variable=self.auto_gun_var,
+                       bg=CARD, activebackground=CARD, font=(FONT, 9),
+                       command=lambda: s.set_auto_gun(self.auto_gun_var.get())).grid(
+            row=row + 2, column=0, columnspan=2, sticky="w")
+        row += 3
         title(right, row, "Window", 14)
         self.tray_var = tk.BooleanVar(value=s.tray)
         tk.Checkbutton(right, text="Minimize to the system tray (click the tray icon to bring it back)",

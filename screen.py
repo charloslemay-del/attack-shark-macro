@@ -519,6 +519,11 @@ SRCCOPY = 0x00CC0020
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
 
 
+def patch_layout(width, height):
+    """The tracking patches: (top left corners, width, height)."""
+    return patch_rects(width, height), PATCH_W, PATCH_H
+
+
 def patch_rects(width, height):
     """(x, y) of each patch's top left corner on a width x height screen."""
     out = []
@@ -646,7 +651,8 @@ if ctypes is not None and sys.platform == "win32":  # pragma: no cover - Windows
 
         name = "Desktop Duplication"
 
-        def __init__(self):
+        def __init__(self, layout=patch_layout):
+            self.layout = layout
             self.factory, self.adapter, self.output = (ctypes.c_void_p() for _ in range(3))
             self.output1, self.device, self.context = (ctypes.c_void_p() for _ in range(3))
             self.dupl, self.staging = ctypes.c_void_p(), ctypes.c_void_p()
@@ -711,7 +717,7 @@ if ctypes is not None and sys.platform == "win32":  # pragma: no cover - Windows
             desc = DXGI_OUTDUPL_DESC()
             _com(self.dupl, 7, ctypes.byref(desc), restype=None)
             self.width, self.height = desc.Width, desc.Height
-            self.rects = patch_rects(self.width, self.height)
+            self.rects, self.pw, self.ph = self.layout(self.width, self.height)
             self.format = None  # the staging texture is made for the first frame's format
 
         def _staging(self, fmt):
@@ -725,7 +731,7 @@ if ctypes is not None and sys.platform == "win32":  # pragma: no cover - Windows
                 raise CaptureError(f"screen format {fmt} not supported")
             _release(self.staging)
             self.format = None
-            tex = D3D11_TEXTURE2D_DESC(PATCH_W * len(self.rects), PATCH_H, 1, 1, fmt, 1, 0,
+            tex = D3D11_TEXTURE2D_DESC(self.pw * len(self.rects), self.ph, 1, 1, fmt, 1, 0,
                                        D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0)
             hr = _com(self.device, 5, ctypes.byref(tex), ctypes.c_void_p(), ctypes.byref(self.staging))
             if hr < 0:
@@ -733,17 +739,25 @@ if ctypes is not None and sys.platform == "win32":  # pragma: no cover - Windows
             self.format = fmt
 
         def reopen(self):
-            self._duplicate()
+            _release(self.dupl)  # grab() starts it again
 
         def grab(self, timeout_ms=50):
             """(time, green bytes, pixels per row) of the patches side by
-            side, or None if no new frame came."""
+            side, or None if no new frame came. AccessLost while the
+            screen is changing mode (a game going fullscreen at another
+            resolution): try again a bit later."""
+            if not self.dupl.value:  # lost at the last mode change: start again
+                try:
+                    self._duplicate()
+                except CaptureError:
+                    raise AccessLost()
             info = DXGI_OUTDUPL_FRAME_INFO()
             res = ctypes.c_void_p()
             hr = _com(self.dupl, 8, ctypes.c_uint(timeout_ms), ctypes.byref(info), ctypes.byref(res))
             if _hr(hr) == DXGI_ERROR_WAIT_TIMEOUT:
                 return None
             if _hr(hr) == DXGI_ERROR_ACCESS_LOST:
+                _release(self.dupl)
                 raise AccessLost()
             if hr < 0:
                 raise CaptureError(f"no frame ({_hr(hr):#x})")
@@ -758,9 +772,9 @@ if ctypes is not None and sys.platform == "win32":  # pragma: no cover - Windows
                     _com(tex, 10, ctypes.byref(desc), restype=None)
                     self._staging(desc.Format)
                     for i, (x, y) in enumerate(self.rects):
-                        box = D3D11_BOX(x, y, 0, x + PATCH_W, y + PATCH_H, 1)
+                        box = D3D11_BOX(x, y, 0, x + self.pw, y + self.ph, 1)
                         _com(self.context, 46, self.staging, ctypes.c_uint(0),
-                             ctypes.c_uint(i * PATCH_W), ctypes.c_uint(0), ctypes.c_uint(0), tex,
+                             ctypes.c_uint(i * self.pw), ctypes.c_uint(0), ctypes.c_uint(0), tex,
                              ctypes.c_uint(0), ctypes.byref(box), restype=None)
                 finally:
                     _release(tex)
@@ -773,7 +787,7 @@ if ctypes is not None and sys.platform == "win32":  # pragma: no cover - Windows
             if hr < 0:
                 raise CaptureError(f"can't read the frame ({_hr(hr):#x})")
             try:
-                data = ctypes.string_at(mapped.pData, mapped.RowPitch * PATCH_H)
+                data = ctypes.string_at(mapped.pData, mapped.RowPitch * self.ph)
             finally:
                 _com(self.context, 15, self.staging, ctypes.c_uint(0), restype=None)
             return info.LastPresentTime / self.freq.value, data[1::4], mapped.RowPitch // 4
@@ -790,14 +804,14 @@ if ctypes is not None and sys.platform == "win32":  # pragma: no cover - Windows
 
         name = "GDI"
 
-        def __init__(self):
+        def __init__(self, layout=patch_layout):
             self.width = _user32.GetSystemMetrics(0)
             self.height = _user32.GetSystemMetrics(1)
-            self.rects = patch_rects(self.width, self.height)
+            self.rects, self.pw, self.ph = layout(self.width, self.height)
             self.screen = _user32.GetDC(None)
             self.mem = _gdi32.CreateCompatibleDC(self.screen)
-            w = PATCH_W * len(self.rects)
-            bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -PATCH_H, 1, 32, 0,
+            w = self.pw * len(self.rects)
+            bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -self.ph, 1, 32, 0,
                                    0, 0, 0, 0, 0)
             self.bits = ctypes.c_void_p()
             self.bmp = _gdi32.CreateDIBSection(self.mem, ctypes.byref(bmi), 0,
@@ -815,9 +829,9 @@ if ctypes is not None and sys.platform == "win32":  # pragma: no cover - Windows
         def grab(self, timeout_ms=50):
             t = time.perf_counter()
             for i, (x, y) in enumerate(self.rects):
-                _gdi32.BitBlt(self.mem, i * PATCH_W, 0, PATCH_W, PATCH_H, self.screen, x, y, SRCCOPY)
+                _gdi32.BitBlt(self.mem, i * self.pw, 0, self.pw, self.ph, self.screen, x, y, SRCCOPY)
             _gdi32.GdiFlush()
-            data = ctypes.string_at(self.bits, self.pitch * 4 * PATCH_H)[1::4]
+            data = ctypes.string_at(self.bits, self.pitch * 4 * self.ph)[1::4]
             if data == self.last:  # no new frame yet
                 time.sleep(0.002)
                 return None
@@ -922,14 +936,11 @@ class Capture:
                 try:
                     got = grab.grab(50)
                     fails = 0
-                except AccessLost:
+                except AccessLost:  # grab() tries again next time
+                    fails += 1
+                    if fails > 200:  # 10 s
+                        raise CaptureError("the screen stayed unavailable")
                     time.sleep(0.05)
-                    try:
-                        grab.reopen()
-                    except Exception:
-                        fails += 1
-                        if fails > 40:
-                            raise
                     continue
                 if got is None:
                     continue
@@ -938,5 +949,144 @@ class Capture:
                 self.add(t, rows, cols)
         except Exception as exc:
             self.error = f"screen capture stopped: {exc}"
+        finally:
+            grab.close()
+
+
+# ------------------------------------------------------------ weapon on screen
+# Which gun you hold, from the weapon icon in the game's HUD (bottom right
+# in R6), so the macro can switch to that gun's pattern by itself. Only a
+# small box is read, a few times a second, every 3rd pixel each way.
+# R6 (seen on the owner's PC at 1280x960): the weapon icons, one row per
+# weapon, the one in hand on a light panel. Just the icon column: the ammo
+# count next to it changes as you fire, and would make the match worse.
+HUD_BOX = (0.806, 0.858, 0.852, 0.956)  # left, top, right, bottom (fractions of the screen)
+HUD_STEP = 3            # px: keep every 3rd pixel each way
+HUD_EVERY_S = 0.25      # how often the box is read
+HUD_MATCH = 0.85        # correlation that counts as the same icon
+HUD_MARGIN = 0.04       # ... and this much better than the next best
+
+
+def hud_layout_for(box):
+    def layout(width, height):
+        x0, y0 = int(box[0] * width), int(box[1] * height)
+        w = max(HUD_STEP * 4, int((box[2] - box[0]) * width))
+        h = max(HUD_STEP * 4, int((box[3] - box[1]) * height))
+        return [(min(x0, width - w), min(y0, height - h))], w, h
+    return layout
+
+
+def signature(green, pitch, w, h):
+    """The box as a short list of numbers (every HUD_STEP-th pixel), without
+    its average brightness and contrast: the same icon matches when the
+    scene behind it is lighter or darker."""
+    vals = []
+    for r in range(0, h, HUD_STEP):
+        vals.extend(green[r * pitch:r * pitch + w:HUD_STEP])
+    mean = sum(vals) / len(vals)
+    dev = [v - mean for v in vals]
+    norm = math.sqrt(sum(d * d for d in dev)) or 1.0
+    return [d / norm for d in dev]
+
+
+def similarity(a, b):
+    """1 for the same picture, about 0 for unrelated ones."""
+    if not a or len(a) != len(b):
+        return 0.0
+    return sum(map(operator.mul, a, b))
+
+
+def best_match(sig, icons):
+    """The name in `icons` {name: signature} that `sig` is, or None if none
+    is clearly it. Returns (name or None, score)."""
+    scores = sorted(((similarity(sig, v), k) for k, v in icons.items()), reverse=True)
+    if not scores:
+        return None, 0.0
+    best, name = scores[0]
+    second = scores[1][0] if len(scores) > 1 else -1.0
+    if best >= HUD_MATCH and best - second >= HUD_MARGIN:
+        return name, best
+    return None, best
+
+
+def pack(sig):
+    """A signature as short text for settings.json (one byte per value)."""
+    return bytes(max(0, min(255, int(round(v * 1000)) + 128)) for v in sig).hex()
+
+
+def unpack(text):
+    try:
+        vals = [b - 128 for b in bytes.fromhex(text)]
+    except (TypeError, ValueError):
+        return []
+    norm = math.sqrt(sum(v * v for v in vals)) or 1.0
+    mean = sum(vals) / len(vals) if vals else 0.0
+    return [(v - mean) / norm for v in vals]
+
+
+class HudWatcher:
+    """Reads the HUD box every HUD_EVERY_S on its own thread; `latest` is
+    (time, signature) of the last read. Start it while it's wanted (auto
+    gun switching on and the macro armed), stop it otherwise."""
+
+    grabbers = GRABBERS
+
+    def __init__(self, box=HUD_BOX):
+        self.box = box
+        self.latest = (0.0, None)
+        self.error = ""
+        self.cpu_s = 0.0     # CPU time this thread used, for the report
+        self.reads = 0
+        self._thread = None
+        self._stop = threading.Event()
+
+    def start(self):
+        if self._thread is not None:
+            return
+        self.error = ""
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            self._stop.set()
+            thread.join(timeout=1.0)
+
+    @property
+    def running(self):
+        return self._thread is not None
+
+    def _run(self):
+        try:
+            _user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+        except Exception:
+            pass
+        grab, errors = None, []
+        for g in self.grabbers:
+            try:
+                grab = g(hud_layout_for(self.box))
+                break
+            except Exception as exc:
+                errors.append(f"{g.name}: {exc}")
+        if grab is None:
+            self.error = "; ".join(errors) or "no screen capture on this system"
+            return
+        try:
+            while not self._stop.wait(HUD_EVERY_S):
+                c0 = time.thread_time()
+                try:
+                    got = grab.grab(20)
+                except AccessLost:  # the next read tries again
+                    self.cpu_s += time.thread_time() - c0
+                    continue
+                if got is not None:
+                    t, green, pitch = got
+                    self.latest = (t, signature(green, pitch, grab.pw, grab.ph))
+                    self.reads += 1
+                self.cpu_s += time.thread_time() - c0
+        except Exception as exc:
+            self.error = f"weapon check stopped: {exc}"
         finally:
             grab.close()
