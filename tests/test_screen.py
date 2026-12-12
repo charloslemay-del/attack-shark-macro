@@ -4,6 +4,7 @@ measure, spray)."""
 
 import math
 import random
+import os
 import unittest
 from array import array
 
@@ -324,11 +325,14 @@ class ScreenLoopTest(unittest.TestCase):
         FakeCapture.instances, FakeCapture.fail = [], False
         self._saved = (ui.MacroWorker.raw_factory, ui.MacroWorker.screen_factory, m.beep)
         ui.MacroWorker.raw_factory = FakeRaw
+        self._log = ui.RECORD_LOG
+        ui.RECORD_LOG = os.devnull
         self.beeps = []
         m.beep = lambda *tones: self.beeps.append(tones)
 
     def tearDown(self):
         ui.MacroWorker.raw_factory, ui.MacroWorker.screen_factory, m.beep = self._saved
+        ui.RECORD_LOG = self._log
 
     def start(self, seconds):
         s = ui.Settings()

@@ -11,6 +11,7 @@ without extra packages.
 """
 
 import bisect
+import datetime
 import functools
 import json
 import math
@@ -35,6 +36,8 @@ if getattr(sys, "frozen", False):
 else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
+RECORD_LOG = os.path.join(APP_DIR, "recording.log")  # what the screen tracking saw, per recording
+RECORD_LOG_MAX = 200_000
 
 Y_MIN, Y_MAX = 0.0, 20.0
 X_MIN, X_MAX = -10.0, 10.0
@@ -1900,6 +1903,7 @@ class MacroWorker(threading.Thread):
             self.record = "aim"
             self.still_since = time.perf_counter()
             m.beep(*BEEP_FAIL)
+            self._rec_log(f"calibration failed: {why} ({len(frames)} frames)")
             if why in (screen.WHY_NO_FRAMES, screen.WHY_BLACK):
                 self._record_said(f"Calibration failed: {why}. Set the game to Borderless "
                                   f"while recording, then hold still to try again",
@@ -1909,6 +1913,9 @@ class MacroWorker(threading.Thread):
                                   f"Calibration failed: {why}")
             return
         self.cal = cal
+        self._rec_log(f"calibrated: px/count x {cal.px_per_count[0]:.3f} y {cal.px_per_count[1]:.3f}, "
+                      f"lag {cal.lag * 1000:.0f} ms, patches used {list(cal.used)}, "
+                      f"{len(frames)} frames")
         self.record = "armed"
         self.skip_press = self.held_before
         m.beep(*BEEP_READY)
@@ -1918,6 +1925,16 @@ class MacroWorker(threading.Thread):
                           f"{cal.lag * 1000:.0f} ms behind). Spray now ({how}) without "
                           f"touching the mouse",
                           f"Spray now ({how}), don't touch the mouse")
+
+    def _rec_log(self, text):
+        """One line about a screen recording in recording.log (kept small)."""
+        try:
+            if os.path.exists(RECORD_LOG) and os.path.getsize(RECORD_LOG) > RECORD_LOG_MAX:
+                os.replace(RECORD_LOG, RECORD_LOG + ".old")
+            with open(RECORD_LOG, "a", encoding="utf-8") as f:
+                f.write(datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+        except OSError:
+            pass
 
     def _screen_take(self, t, pressed):
         """The spray's recoil, once the screen has shown all of it."""
@@ -1929,7 +1946,25 @@ class MacroWorker(threading.Thread):
         t0 = self.rec_t0
         frames = self.cap.since(t0 + self.cal.lag - 0.2)
         user = [(t0 + dt, dx, dy) for dt, dx, dy in self.raw.since(t0, self.rec_end)]
-        view = screen.camera(frames, self.cal)
+        pos, breaks = screen.track(frames)
+        view = screen.camera(frames, self.cal, pos, breaks)
+        try:
+            cal = self.cal
+            n = len(frames)
+            seen = sum(v is not None for v in view)
+            lost = [sum(q[p] is None for q in pos) for p in range(len(pos[0]) if pos else 0)]
+            rejoined = sum(sum(b) for b in breaks)
+            span = (frames[-1][0] - frames[0][0]) if n > 1 else 0.0
+            ux = sum(dx for _t, dx, _dy in user)
+            uy = sum(dy for _t, _dx, dy in user)
+            self._rec_log(
+                f"take: {n} frames in {span:.2f} s ({n / span if span else 0:.0f} fps), camera known "
+                f"{seen}/{n}, patch frames lost {lost}, found again {rejoined}, "
+                f"px/count x {cal.px_per_count[0]:.3f} y {cal.px_per_count[1]:.3f}, lag "
+                f"{cal.lag * 1000:.0f} ms, patches used {list(cal.used)}, your mouse {ux:.0f},{uy:.0f} "
+                f"counts, scope {SCOPES[self.s.scope]}, profile {self.s.active}/{self.s.current_gun()}")
+        except Exception as e:  # logging must never stop a recording
+            self._rec_log(f"take: could not log ({e!r})")
         if self.rec_correct:
             # What the macro's pull left over, then the whole recoil: the
             # camera's moves minus yours and the macro's.
@@ -1937,6 +1972,8 @@ class MacroWorker(threading.Thread):
             self.rec_left.append(screen.furthest(left, self.cal))
             user = user + self.rec_sent
         samples = screen.recoil_samples(frames, self.cal, t0, self.rec_end, user, view)
+        self._rec_log(f"recoil: {len(samples)} moves, {sum(a for _m, a, _b in samples):.0f} right, "
+                      f"{sum(b for _m, _a, b in samples):.0f} down (counts), sprayed {self.rec_ms:.0f} ms")
         return samples, self.rec_ms, self.rec_mult
 
     def _finish_recording(self, why=""):
